@@ -292,6 +292,25 @@ describe("subfolder mode prompts", () => {
 		expect(buildPlan(input, model).members.find((m) => m.id === "worker-1")!.workspace.kind).toBe("worktree");
 	});
 
+	it("in a repository with no commits, shared members get worktrees and read-only ones stay read-only", () => {
+		const shared = {
+			...input,
+			members: [
+				{ id: "worker-1", role: "worker" as const, brief: "Write notes.md", workspace: "shared" as const },
+				{ id: "verifier", role: "verifier" as const, brief: "Check notes.md", workspace: "readonly" as const },
+			],
+		};
+		const plan = buildPlan(shared, model, { git: true, snapshot: true });
+		expect(plan.snapshot).toBe(true);
+		expect(plan.noGit).toBeUndefined();
+		expect(plan.members.filter((m) => m.role === "worker" || m.role === "verifier").map((m) => m.workspace)).toEqual([
+			{ kind: "worktree", branch: "swarm/worker-1" },
+			{ kind: "readonly" },
+		]);
+		expect(buildPlan(shared, model).members.find((m) => m.id === "worker-1")!.workspace.kind).toBe("shared");
+		expect(buildPlan(shared, model).snapshot).toBeUndefined();
+	});
+
 	it("tells members to write in their own folder, and never to commit or push", () => {
 		const plan = buildPlan(input, model, { git: false });
 		const p = loadPrompts(dir(), {});

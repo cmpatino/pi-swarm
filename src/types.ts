@@ -165,11 +165,16 @@ export interface SwarmPlan {
 	boardPath: string;
 	estimatedCostUsd?: number;
 	/**
-	 * The folder is not a git repository with a commit: each member works in a subfolder of its own
+	 * The folder is not in a git repository: each member works in a subfolder of its own
 	 * (workspace kind "folder"), with no worktrees, team branch or merge, and the subfolders are
 	 * copied into swarm-output/ at the end of the run.
 	 */
 	noGit?: boolean;
+	/**
+	 * The repository has no commits yet: worktrees branch from a snapshot of the working tree, and
+	 * every editing member gets one (there is no shared checkout to land work from).
+	 */
+	snapshot?: boolean;
 }
 
 export interface SwarmSnapshot {

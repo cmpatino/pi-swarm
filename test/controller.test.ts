@@ -957,7 +957,7 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 90_000);
 
-	it("in a repository with no commits, members work in their own folders and no branch is made", async () => {
+	it("a folder plan in a repository with no commits makes no branch", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "swarm-unborn-"));
 		execFileSync("git", ["init", "-q"], { cwd });
 		const c = controller(cwd, {}, [], undefined, undefined, { plan: folderPlan() });
@@ -972,6 +972,147 @@ describe("SwarmController with real Pi children", () => {
 			await c.stop();
 		}
 	}, 90_000);
+
+	describe("in a repository with no commits", () => {
+		const git = (cwd: string, ...a: string[]) =>
+			execFileSync("git", a, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+		const fresh = (files: Record<string, string> = {}) => {
+			const cwd = mkdtempSync(join(tmpdir(), "swarm-unborn-"));
+			git(cwd, "init", "-q");
+			for (const [path, text] of Object.entries(files)) {
+				mkdirSync(join(cwd, path, ".."), { recursive: true });
+				writeFileSync(join(cwd, path), text);
+			}
+			return cwd;
+		};
+		const refs = (cwd: string) => git(cwd, "for-each-ref", "--format=%(refname)").split("\n").filter(Boolean);
+
+		it("members get worktrees of the files, without ignored ones, and HEAD and the index stay as they were", async () => {
+			const cwd = fresh({
+				".gitignore": "secret.env\n",
+				"secret.env": "x\n",
+				"staged.txt": "s\n",
+				"src/loose.txt": "l\n",
+			});
+			git(cwd, "add", "staged.txt");
+			const index = readFileSync(join(cwd, ".git", "index"));
+			const c = controller(cwd);
+			try {
+				await c.start();
+				expect(c.board.entries.find((e) => e.text.startsWith("started"))?.text).toContain(
+					`worktrees swarm/${c.runId}/worker-1`,
+				);
+				for (const m of ["worker-1", "verifier"]) {
+					const wt = join(c.runDir, "worktrees", m);
+					expect(readFileSync(join(wt, "staged.txt"), "utf8")).toBe("s\n");
+					expect(readFileSync(join(wt, "src", "loose.txt"), "utf8")).toBe("l\n");
+					expect(existsSync(join(wt, ".gitignore"))).toBe(true);
+					expect(existsSync(join(wt, "secret.env"))).toBe(false);
+					expect(existsSync(join(wt, ".pi"))).toBe(false);
+				}
+				expect(git(join(c.runDir, "worktrees", "worker-1"), "rev-parse", "HEAD")).toBe(git(cwd, "rev-parse", c.branch));
+				expect(() => git(cwd, "rev-parse", "--verify", "-q", "HEAD")).toThrow();
+				expect(git(cwd, "symbolic-ref", "HEAD")).toMatch(/^refs\/heads\/(main|master)$/);
+				expect(readFileSync(join(cwd, ".git", "index")).equals(index)).toBe(true);
+				expect(refs(cwd).every((r) => r.startsWith(`refs/heads/swarm/${c.runId}/`))).toBe(true);
+				expect(refs(cwd)).toContain(`refs/heads/${c.branch}`);
+			} finally {
+				await c.stop();
+			}
+		}, 90_000);
+
+		it("with no files, the base is an empty commit and the user's repository gets no index", async () => {
+			const cwd = fresh();
+			const c = controller(cwd);
+			try {
+				await c.start();
+				expect(git(cwd, "rev-parse", `${c.branch}^{tree}`)).toBe(git(cwd, "hash-object", "-t", "tree", "/dev/null"));
+				expect(existsSync(join(c.runDir, "worktrees", "worker-1"))).toBe(true);
+				expect(existsSync(join(cwd, ".git", "index"))).toBe(false);
+				expect(() => git(cwd, "rev-parse", "--verify", "-q", "HEAD")).toThrow();
+			} finally {
+				await c.stop();
+			}
+		}, 90_000);
+
+		/**
+		 * Run with no global or system git config, and no identity from the environment. The global
+		 * config only sets user.useConfigOnly, so git never guesses an identity from the host name.
+		 */
+		const noIdentity = async (body: () => Promise<void>) => {
+			const saved = { ...process.env };
+			const global = join(mkdtempSync(join(tmpdir(), "swarm-gitconfig-")), "config");
+			writeFileSync(global, "[user]\n\tuseConfigOnly = true\n");
+			Object.assign(process.env, { GIT_CONFIG_GLOBAL: global, GIT_CONFIG_NOSYSTEM: "1" });
+			for (const k of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"])
+				delete process.env[k];
+			try {
+				await body();
+			} finally {
+				process.env = saved;
+			}
+		};
+		const idents = (cwd: string, ref: string) => git(cwd, "log", "-1", "--format=%an <%ae> / %cn <%ce>", ref);
+
+		it("with no identity git can resolve, the base commit is by pi-swarm", async () => {
+			await noIdentity(async () => {
+				const cwd = fresh({ "a.txt": "a\n" });
+				const c = controller(cwd);
+				try {
+					expect(() => git(cwd, "var", "GIT_AUTHOR_IDENT")).toThrow();
+					await c.start();
+					expect(idents(cwd, c.branch)).toBe("pi-swarm <pi-swarm@localhost> / pi-swarm <pi-swarm@localhost>");
+					expect(existsSync(join(c.runDir, "worktrees", "worker-1", "a.txt"))).toBe(true);
+					expect(() => git(cwd, "config", "user.name")).toThrow();
+				} finally {
+					await c.stop();
+				}
+			});
+		}, 90_000);
+
+		it("author and committer come from author.* and committer.* when only those are set", async () => {
+			await noIdentity(async () => {
+				const cwd = fresh({ "a.txt": "a\n" });
+				git(cwd, "config", "author.name", "Ann");
+				git(cwd, "config", "author.email", "ann@example.com");
+				const c = controller(cwd);
+				try {
+					await c.start();
+					// The committer is not configured, so only that role falls back.
+					expect(idents(cwd, c.branch)).toBe("Ann <ann@example.com> / pi-swarm <pi-swarm@localhost>");
+				} finally {
+					await c.stop();
+				}
+				git(cwd, "config", "committer.name", "Cy");
+				git(cwd, "config", "committer.email", "cy@example.com");
+				const config = readFileSync(join(cwd, ".git", "config"));
+				const d = controller(cwd);
+				try {
+					await d.start();
+					expect(idents(cwd, d.branch)).toBe("Ann <ann@example.com> / Cy <cy@example.com>");
+					expect(readFileSync(join(cwd, ".git", "config")).equals(config)).toBe(true);
+				} finally {
+					await d.stop();
+				}
+			});
+		}, 90_000);
+
+		it("a plan with a shared checkout is refused before anything is made", async () => {
+			const cwd = fresh({ "a.txt": "a\n" });
+			const p = plan();
+			const shared = {
+				...p,
+				members: p.members.map((m) => (m.role === "worker" ? { ...m, workspace: { kind: "shared" as const } } : m)),
+			};
+			const c = controller(cwd, {}, [], undefined, undefined, { plan: shared });
+			try {
+				await expect(c.start()).rejects.toThrow(/A shared checkout needs a commit/);
+				expect(refs(cwd)).toEqual([]);
+			} finally {
+				await c.stop();
+			}
+		}, 90_000);
+	});
 
 	it("posts for the coordinator that arrive in the turn that finishes the run are never delivered", async () => {
 		const cwd = repo();

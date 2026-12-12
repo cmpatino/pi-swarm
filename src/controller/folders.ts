@@ -1,4 +1,4 @@
-// Subfolder mode, for a folder that is not a git repository with a commit: each member works in a
+// Subfolder mode, for a folder that is not in a git repository: each member works in a
 // folder of its own, and at the end of the run the folders are copied into the project.
 import { createHash } from "node:crypto";
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";

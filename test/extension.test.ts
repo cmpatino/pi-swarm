@@ -543,7 +543,7 @@ describe("finishing and planning", () => {
 	});
 });
 
-describe("swarms outside a git repository", () => {
+describe("swarm workspaces with and without git", () => {
 	const notRepo = () => mkdtempSync(join(tmpdir(), "swarm-norepo-"));
 	const unborn = () => {
 		const dir = mkdtempSync(join(tmpdir(), "swarm-unborn-"));
@@ -551,36 +551,40 @@ describe("swarms outside a git repository", () => {
 		return dir;
 	};
 
-	for (const [name, make] of [
-		["a folder outside any repository", notRepo],
-		["a repository with no commits", unborn],
-	] as const) {
-		it(`in ${name}, members get subfolders and the card says so`, async () => {
-			const f = fakePi();
-			f.ctx.cwd = make();
-			await f.commands.get("swarm")?.handler("Write a haiku", f.ctx);
-			expect(f.userMessages[0]).toMatch(/not a git repository: each member will work in a subfolder/);
-			await f.swarmPlan();
-			const plan = f.seen.opts!.plan;
-			expect(plan.noGit).toBe(true);
-			expect(
-				new Set(
-					plan.members.filter((m) => m.role !== "coordinator" && m.role !== "monitor").map((m) => m.workspace.kind),
-				),
-			).toEqual(new Set(["folder"]));
-			expect(f.messages[0]?.content).toContain("No git repo: members work in their own subfolders");
-			expect(f.selects[0]?.some((c) => /worktree|shared checkout/.test(c))).toBe(false);
-		});
-	}
-
-	it("in a repository with a commit, members get worktrees as before", async () => {
+	it("in a folder outside any repository, members get subfolders and the card says so", async () => {
 		const f = fakePi();
-		await f.commands.get("swarm")?.handler("Build gguf-peek", f.ctx);
-		expect(f.userMessages[0]).not.toMatch(/not a git repository/);
+		f.ctx.cwd = notRepo();
+		await f.commands.get("swarm")?.handler("Write a haiku", f.ctx);
+		expect(f.userMessages[0]).toMatch(/not a git repository: each member will work in a subfolder/);
 		await f.swarmPlan();
 		const plan = f.seen.opts!.plan;
-		expect(plan.noGit).toBeUndefined();
-		expect(plan.members.filter((m) => m.role === "worker").every((m) => m.workspace.kind === "worktree")).toBe(true);
-		expect(f.messages[0]?.content).not.toContain("No git repo");
+		expect(plan.noGit).toBe(true);
+		expect(
+			new Set(
+				plan.members.filter((m) => m.role !== "coordinator" && m.role !== "monitor").map((m) => m.workspace.kind),
+			),
+		).toEqual(new Set(["folder"]));
+		expect(f.messages[0]?.content).toContain("No git repo: members work in their own subfolders");
+		expect(f.selects[0]?.some((c) => /worktree|shared checkout/.test(c))).toBe(false);
 	});
+
+	for (const [name, make] of [
+		["a repository with a commit", undefined],
+		["a repository with no commits", unborn],
+	] as const) {
+		it(`in ${name}, members get worktrees`, async () => {
+			const f = fakePi();
+			if (make) f.ctx.cwd = make();
+			await f.commands.get("swarm")?.handler("Build gguf-peek", f.ctx);
+			expect(f.userMessages[0]).not.toMatch(/not a git repository/);
+			await f.swarmPlan();
+			const plan = f.seen.opts!.plan;
+			expect(plan.noGit).toBeUndefined();
+			expect(plan.snapshot).toBe(make ? true : undefined);
+			expect(plan.members.filter((m) => m.role === "worker").every((m) => m.workspace.kind === "worktree")).toBe(true);
+			expect(f.messages[0]?.content).not.toContain("No git repo");
+			expect(f.messages[0]?.content.includes("No commits yet: worktrees branch from a snapshot")).toBe(!!make);
+			expect(f.selects[0]?.includes("Use one shared checkout instead of worktrees")).toBe(!make);
+		});
+	}
 });

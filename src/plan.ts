@@ -47,11 +47,16 @@ export function estimateCost(model: HostedModel, members: number): number {
 }
 
 /**
- * Bind a swarm_plan call to the session's model. With git false (the folder is not a git
- * repository with a commit) every member gets a subfolder of its own, whatever the plan asked for:
- * worktrees need a commit to branch from.
+ * Bind a swarm_plan call to the session's model. With git false (the folder is not in a git
+ * repository) every member gets a subfolder of its own, whatever the plan asked for: worktrees need
+ * a repository. With snapshot (a repository with no commits) shared members get worktrees: the
+ * user's checkout has no history to land work on.
  */
-export function buildPlan(input: PlanInput, model: HostedModel, opts: { git?: boolean } = {}): SwarmPlan {
+export function buildPlan(
+	input: PlanInput,
+	model: HostedModel,
+	opts: { git?: boolean; snapshot?: boolean } = {},
+): SwarmPlan {
 	const git = opts.git ?? true;
 	const id = slug(input.id || input.goal);
 	const seen = new Set(["coordinator", "monitor"]);
@@ -69,7 +74,8 @@ export function buildPlan(input: PlanInput, model: HostedModel, opts: { git?: bo
 		const mid = slug(m.id);
 		if (seen.has(mid)) throw new Error(`Duplicate or reserved member id @${mid}`);
 		seen.add(mid);
-		const kind = !git ? "folder" : (m.workspace ?? (m.role === "verifier" ? "readonly" : "worktree"));
+		const asked = m.workspace ?? (m.role === "verifier" ? "readonly" : "worktree");
+		const kind = !git ? "folder" : opts.snapshot && asked === "shared" ? "worktree" : asked;
 		members.push({
 			id: mid,
 			role: m.role,
@@ -93,6 +99,7 @@ export function buildPlan(input: PlanInput, model: HostedModel, opts: { git?: bo
 		boardPath: `.pi/swarms/${id}-…/`,
 		estimatedCostUsd: estimateCost(model, children + 1),
 		...(git ? {} : { noGit: true }),
+		...(git && opts.snapshot ? { snapshot: true } : {}),
 	};
 }
 

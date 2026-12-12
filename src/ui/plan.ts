@@ -6,8 +6,10 @@ import { fullModelId, type PlanMember, type SwarmPlan } from "../types.ts";
 import { cell, clip, type RenderKit, tokens, usd } from "./format.ts";
 import { routeLabel } from "./model.ts";
 
-/** The plan card's notice for a folder that is not a git repository with a commit. */
+/** The plan card's notice for a folder that is not in a git repository. */
 export const NO_GIT_NOTICE = "No git repo: members work in their own subfolders";
+/** The plan card's notice for a git repository with no commits yet. */
+export const SNAPSHOT_NOTICE = "No commits yet: worktrees branch from a snapshot of your files";
 
 export function workspaceLabel(m: PlanMember): string {
 	switch (m.workspace.kind) {
@@ -86,6 +88,7 @@ export function planLines(
 					(shared ? "one shared checkout for all workers" : "git worktree per editing worker") +
 					t.fg("muted", ` · verifier reads main · board ${plan.boardPath}`),
 	);
+	if (plan.snapshot) lines.push(" ".repeat(11) + t.fg("warning", SNAPSHOT_NOTICE));
 	if (!plan.noGit) lines.push(label("merge") + mergeLabel(policy));
 	const cap = policy.budgetUsd ? ` · stops at ${usd(policy.budgetUsd)}` : "";
 	if (plan.estimatedCostUsd !== undefined) {
@@ -125,8 +128,8 @@ export function startChoices(plan: SwarmPlan): string[] {
 	return [
 		`Start  · spawns ${spawned} Pi members (pi --mode rpc) on ${fullModelId(plan.model)}${worktrees ? `, creates ${worktrees} worktrees` : ""}`,
 		"Edit a brief",
-		// Without git there are no worktrees to switch to.
-		...(plan.noGit
+		// Without git there are no worktrees to switch from; without a commit, no checkout to share.
+		...(plan.noGit || plan.snapshot
 			? []
 			: [shared ? "Use a git worktree per editing worker" : "Use one shared checkout instead of worktrees"]),
 		"Cancel",

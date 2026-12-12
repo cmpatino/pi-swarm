@@ -5,7 +5,7 @@ import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { BoardView } from "../src/ui/board.ts";
 import { clip, duration, type RenderKit, type Th, tokens, usd } from "../src/ui/format.ts";
 import { plainKit } from "../src/ui/plain.ts";
-import { planLines, startChoices, toggleWorkspaces } from "../src/ui/plan.ts";
+import { planLines, SNAPSHOT_NOTICE, startChoices, toggleWorkspaces } from "../src/ui/plan.ts";
 import { statusText, trayLines } from "../src/ui/tray.ts";
 import { TriageView } from "../src/ui/triage.ts";
 
@@ -80,6 +80,17 @@ describe("screen text", () => {
 		expect(startChoices(shared)[0]).not.toContain("worktrees");
 		expect(startChoices(shared)[2]).toBe("Use a git worktree per editing worker");
 		expect(toggleWorkspaces(shared).members).toEqual(plan.members);
+	});
+
+	it("in a repository with no commits, the card says so and offers no shared checkout", () => {
+		const plan = { ...fixturePlan(), snapshot: true };
+		const text = plain(planLines(plainKit, plan, policy, { expanded: true, started: false }, 148));
+		expect(text).toContain(SNAPSHOT_NOTICE);
+		expect(text).toContain("git worktree per editing worker");
+		expect(startChoices(plan)).toEqual([startChoices(plan)[0], "Edit a brief", "Cancel"]);
+		expect(plain(planLines(plainKit, fixturePlan(), policy, { expanded: true, started: false }, 148))).not.toContain(
+			SNAPSHOT_NOTICE,
+		);
 	});
 
 	it("tray shows the hosted-model footer instead of slot columns", () => {

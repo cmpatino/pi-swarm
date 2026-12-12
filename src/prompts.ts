@@ -27,8 +27,8 @@ export const SECTIONS = [
 ] as const;
 export type Section = (typeof SECTIONS)[number];
 /**
- * A section's variant for a folder that is not a git repository with a commit, where members share
- * the folder and there is no team branch: `## team (no git)` replaces `## team` there.
+ * A section's variant for a folder that is not in a git repository, where members work in
+ * subfolders of their own and there is no team branch: `## team (no git)` replaces `## team` there.
  */
 export const NO_GIT = " (no git)";
 export const TOOLS = ["post_message", "read_board", "swarm_wait"] as const;

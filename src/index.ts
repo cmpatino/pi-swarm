@@ -387,7 +387,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					}
 					continue;
 				}
-				if (!plan.noGit && choice === choices[2]) {
+				if (!plan.noGit && !plan.snapshot && choice === choices[2]) {
 					plan = toggleWorkspaces(plan);
 					continue;
 				}
@@ -452,12 +452,13 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		};
 
 		/**
-		 * Whether members can work in git worktrees here: the folder is in a git repository with a
-		 * commit to branch from. Elsewhere (no repository, or no commit yet) they share the folder.
+		 * Whether members can work in git worktrees here (the folder is in a git repository; elsewhere
+		 * each member works in a subfolder of its own), and whether the repository has no commits yet,
+		 * so worktrees branch from a snapshot of the working tree.
 		 */
-		const gitReady = async (cwd: string): Promise<boolean> => {
+		const gitState = async (cwd: string): Promise<{ git: boolean; snapshot: boolean }> => {
 			const root = await repoRoot(cwd);
-			return root !== undefined && (await hasCommit(root));
+			return { git: root !== undefined, snapshot: root !== undefined && !(await hasCommit(root)) };
 		};
 
 		/** Start a confirmed plan. Returns the message for the coordinator's tool result. */
@@ -535,9 +536,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				if (planning) planning.called = true;
 				if (!ctx.model) throw new Error("No model is selected");
 				const plan = await repoRelative(
-					buildPlan(params as PlanInput, hostedModelFrom(ctx.model as unknown as SessionModel), {
-						git: await gitReady(ctx.cwd),
-					}),
+					buildPlan(
+						params as PlanInput,
+						hostedModelFrom(ctx.model as unknown as SessionModel),
+						await gitState(ctx.cwd),
+					),
 					ctx,
 				);
 				const approved = await confirmPlan(plan, ctx);
@@ -802,7 +805,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				ctx.ui.notify("Pick a model first (for example --model Qwen/Qwen3.8-27B:wafer).", "warning");
 				return;
 			}
-			const git = await gitReady(ctx.cwd);
+			const { git } = await gitState(ctx.cwd);
 			pi.setActiveTools([...new Set([...pi.getActiveTools(), "swarm_plan"])]);
 			planning = { goal, called: false, nudged: false };
 			pi.sendUserMessage(planningPrompt(goal, { git }));
@@ -846,7 +849,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			}
 			const approved = await confirmPlan(
 				await repoRelative(
-					buildPlan(input, hostedModelFrom(ctx.model as unknown as SessionModel), { git: await gitReady(ctx.cwd) }),
+					buildPlan(input, hostedModelFrom(ctx.model as unknown as SessionModel), await gitState(ctx.cwd)),
 					ctx,
 				),
 				ctx,
