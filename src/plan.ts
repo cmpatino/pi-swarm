@@ -125,13 +125,38 @@ export function relativeBriefs(plan: SwarmPlan, root: string): { plan: SwarmPlan
 	return { plan: changed.length ? { ...plan, members } : plan, changed };
 }
 
+/** A compact swarm_plan call for the planning prompt, so a small model sees the arguments' shape. */
+const planExample = (git: boolean): string =>
+	JSON.stringify({
+		id: "fix-parser",
+		goal: "…",
+		members: [
+			{
+				id: "worker-1",
+				role: "worker",
+				brief: git
+					? "Owns src/parser.py; done when tests/test_parser.py passes; then @mention @verifier with the SHA."
+					: "Owns parser.py in its folder; done when test_parser.py passes; then @mention @verifier with the files.",
+			},
+			{
+				id: "verifier",
+				role: "verifier",
+				brief: git
+					? "Runs the tests on each handed-off commit; signs off to @coordinator naming the SHA."
+					: "Runs the tests on each handoff; signs off to @coordinator naming the files.",
+			},
+		],
+	});
+
 export const planningPrompt = (goal: string, opts: { git?: boolean } = {}): string =>
 	[
 		`Plan a swarm for this goal: ${goal}`,
 		"",
-		"Look at the repository just enough to split the work. Then call swarm_plan once with a short id,",
-		"the goal, and 2-4 members: workers that each own distinct files, and one verifier that runs the tests.",
-		"Each brief names the owner's files, what done looks like, and who to @mention when finished.",
+		"Use at most 3 read or ls calls first, just enough to split the work. Then your reply must be one swarm_plan",
+		"tool call with a short id, the goal, and 2-4 members: workers that each own distinct files, and one verifier",
+		"that runs the tests. Each brief names the owner's files, what done looks like, and who to @mention when finished.",
+		'A plan written as text does nothing: no swarm exists until swarm_plan returns "Started swarm".',
+		`Example arguments: ${planExample(opts.git !== false)}`,
 		...(opts.git === false
 			? [
 					"This folder is not a git repository: each member will work in a subfolder of its own, with no",

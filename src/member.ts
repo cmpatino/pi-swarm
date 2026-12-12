@@ -47,6 +47,10 @@ export const formatEntry = (e: BoardEntry): string => {
 	return `#${e.seq} @${e.from}${to} [${e.kind}]${ref}\n${e.text}`;
 };
 
+/** post_message's result. SWARM.md's board section tells members a post counts only with this text. */
+export const postedText = (e: BoardEntry): string =>
+	`Posted #${e.seq}${e.to.length ? ` to ${e.to.map((t) => `@${t}`).join(", ")}` : ""}.`;
+
 export const formatPage = (page: BoardPage): string =>
 	page.entries.length ? page.entries.map(formatEntry).join("\n\n") : `No posts after #${page.last}.`;
 
@@ -158,8 +162,7 @@ export default function memberExtension(pi: ExtensionAPI): void {
 		}),
 		async execute(_id, params) {
 			const { entry } = await board.request<{ entry: BoardEntry }>({ op: "post", draft: params });
-			const to = entry.to.length ? ` to ${entry.to.map((t) => `@${t}`).join(", ")}` : "";
-			return { content: text(`Posted #${entry.seq}${to}.`), details: { seq: entry.seq } };
+			return { content: text(postedText(entry)), details: { seq: entry.seq } };
 		},
 	});
 

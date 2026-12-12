@@ -212,6 +212,7 @@ export function promptVars(
 			.map((id) => `@${id}`)
 			.join(", "),
 		finish: finishRule(ofRole("verifier")[0] ?? "coordinator", noGit ? undefined : branch),
+		finish_now: finishNow(),
 	};
 }
 
@@ -235,6 +236,15 @@ export function finishRule(
 		`Call swarm_finish only in the last ${timed.warnMinutes} minutes, when ${signed}; earlier calls are refused.`,
 		"Only if a real blocker stops all useful work, call it earlier with blocker set to the reason, which goes on the board.",
 	].join(" ");
+}
+
+/**
+ * What the coordinator does on the verifier's sign-off ({{finish_now}}): finish, unless a timed run
+ * is still before the window in which swarm_finish is accepted (the same check as finish()).
+ */
+export function finishNow(timed?: { leftMs: number; warnMinutes: number }): string {
+	if (!timed || timed.leftMs <= timed.warnMinutes * 60_000) return "call swarm_finish now";
+	return `do not call swarm_finish yet: hand out the next improvement or end your turn, and finish in the last ${timed.warnMinutes} minutes`;
 }
 
 const minutesOf = (ms: number) => Math.max(0, Math.round(ms / 60_000));
@@ -608,7 +618,7 @@ export class SwarmController implements SwarmSource {
 			// {{finish}} is the run's live rule, timed or not, in every section the controller renders.
 			memberSystemPrompt(this.prompts, m.plan.role, {
 				...promptVars(plan, m.plan, m.cwd, this.branch, this.noGit, this.root),
-				finish: this.finishRule(),
+				...this.finishVars(),
 			}),
 			// Read-only members cannot edit files; their commands run in a scratch checkout.
 			...(m.plan.workspace.kind === "readonly" ? ["--exclude-tools", READONLY_EXCLUDED.join(",")] : []),
@@ -774,8 +784,8 @@ export class SwarmController implements SwarmSource {
 		return entry;
 	}
 
-	/** The coordinator's prompt from SWARM.md (team, board, role: coordinator), for the user's session. */
-	coordinatorPrompt(): string {
+	/** The coordinator's placeholder values, with the run's live finish rule. */
+	private coordinatorVars(): Vars {
 		const pm = this.plan.members.find((m) => m.role === "coordinator") ?? {
 			id: "coordinator",
 			role: "coordinator" as const,
@@ -783,12 +793,31 @@ export class SwarmController implements SwarmSource {
 			brief: "",
 		};
 		const vars = promptVars(this.plan, pm, this.root || this.opts.cwd, this.branch, this.noGit, this.root);
-		return memberSystemPrompt(this.prompts, "coordinator", { ...vars, finish: this.finishRule() });
+		return { ...vars, ...this.finishVars() };
+	}
+
+	/** The coordinator's prompt from SWARM.md (team, board, role: coordinator), for the user's session. */
+	coordinatorPrompt(): string {
+		return memberSystemPrompt(this.prompts, "coordinator", this.coordinatorVars());
+	}
+
+	/**
+	 * SWARM.md's `wake: coordinator`, sent with the board posts that wake the coordinator: the finish
+	 * rule and the next action. Empty when a project switches the section off.
+	 */
+	coordinatorWake(): string {
+		return section(this.prompts, "wake: coordinator", this.coordinatorVars()) ?? "";
 	}
 
 	/** Milliseconds left in a timed run; undefined without a time limit or before it starts. */
 	timeLeftMs(): number | undefined {
 		return this.deadline === undefined ? undefined : Math.max(0, this.deadline - this.mono());
+	}
+
+	/** A timed run's time left and finish window; undefined without a time limit or in the final round. */
+	private timed(): { leftMs: number; warnMinutes: number } | undefined {
+		const leftMs = this.timeLeftMs();
+		return leftMs === undefined || this.ending ? undefined : { leftMs, warnMinutes: this.opts.policy.warnMinutes };
 	}
 
 	/** The coordinator's rule for swarm_finish right now, with the time left in a timed run. */
@@ -802,6 +831,11 @@ export class SwarmController implements SwarmSource {
 		);
 	}
 
+	/** {{finish}} and {{finish_now}} for the run right now. */
+	private finishVars(): Vars {
+		return { finish: this.finishRule(), finish_now: finishNow(this.timed()) };
+	}
+
 	/** Vars for a run-wide section (keep-going, time-warning, final), addressed to the coordinator. */
 	private runVars(minutes?: number): Vars {
 		const pm = this.plan.members.find((m) => m.role === "coordinator");
@@ -810,7 +844,7 @@ export class SwarmController implements SwarmSource {
 			: { branch: this.branch, goal: this.plan.goal };
 		return {
 			...base,
-			finish: this.finishRule(),
+			...this.finishVars(),
 			...(minutes !== undefined ? { minutes: Math.max(0, Math.round(minutes)) } : {}),
 		};
 	}
@@ -920,7 +954,7 @@ export class SwarmController implements SwarmSource {
 		const which = unread.length ? `#${unread.join(", #")}` : "the board";
 		const wake = section(this.prompts, "wake", {
 			...promptVars(this.plan, m.plan, m.cwd, this.branch, this.noGit, this.root),
-			finish: this.finishRule(),
+			...this.finishVars(),
 		});
 		return [`New posts for you on the swarm board: ${which}.`, wake].filter(Boolean).join("\n\n");
 	}
@@ -1272,9 +1306,13 @@ export class SwarmController implements SwarmSource {
 		if (!reason && (early || unmet.length)) {
 			this.finishing = false;
 			if (early) {
+				// The same early refusal twice in one turn ends it, as below: the time warning wakes it.
+				const again = this.lastRefusal?.turn === this.coordinatorTurn && this.lastRefusal.unmet === "early";
+				this.lastRefusal = { turn: this.coordinatorTurn, unmet: "early" };
 				return {
+					...(again ? { endTurn: true } : {}),
 					refused: [
-						`swarm_finish refused: about ${minutesOf(left)} of the run's ${this.opts.policy.timeLimitMinutes} minutes remain, and it is accepted only in the last ${this.opts.policy.warnMinutes}.`,
+						`swarm_finish refused${again ? " again; your turn ends here" : ""}: about ${minutesOf(left)} of the run's ${this.opts.policy.timeLimitMinutes} minutes remain, and it is accepted only in the last ${this.opts.policy.warnMinutes}.`,
 						keep(),
 						blockerHint,
 					].join("\n\n"),

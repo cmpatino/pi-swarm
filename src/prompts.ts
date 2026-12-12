@@ -1,4 +1,4 @@
-// The SWARM.md prompt layer: templated sections that make up each member's prompt, the wake,
+// The SWARM.md prompt layer: templated sections that make up each member's prompt, the wakes,
 // keep-going, time-warning and final messages, and the board tools' descriptions.
 // Format and lookup order: docs/swarm-md.md.
 import { createHash } from "node:crypto";
@@ -21,6 +21,7 @@ export const SECTIONS = [
 	"role: worker",
 	"role: verifier",
 	"wake",
+	"wake: coordinator",
 	"keep-going",
 	"time-warning",
 	"final",
@@ -51,6 +52,7 @@ export const PLACEHOLDERS = [
 	"workers",
 	"minutes",
 	"finish",
+	"finish_now",
 ] as const;
 export type Vars = Partial<Record<(typeof PLACEHOLDERS)[number], string | number>>;
 

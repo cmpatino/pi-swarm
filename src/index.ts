@@ -12,7 +12,7 @@ import { Type } from "typebox";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
 import { hasCommit, repoRoot } from "./controller/git.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
-import { formatEntry, formatPage } from "./member.ts";
+import { formatEntry, formatPage, postedText } from "./member.ts";
 import {
 	buildPlan,
 	hostedModelFrom,
@@ -98,6 +98,8 @@ export interface LiveSwarm extends SwarmSource {
 	recordCoordinatorUsage(delta: Usage): void;
 	/** The coordinator's SWARM.md prompt (team, board, role: coordinator). */
 	coordinatorPrompt?(): string;
+	/** SWARM.md's `wake: coordinator` (the finish rule and the next action), sent with its board posts. */
+	coordinatorWake?(): string;
 }
 
 export type SwarmFactory = (
@@ -419,10 +421,15 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		const sendPosts = (entries: BoardEntry[], triggerTurn: boolean) => {
 			const left = live?.timeLeftMs?.();
 			const clock = left === undefined ? "" : ` · about ${Math.round(left / 60_000)} minutes remain`;
+			const wake = live?.coordinatorWake ? live.coordinatorWake() : (live?.finishRule?.() ?? "");
 			pi.sendMessage(
 				{
 					customType: "swarm",
-					content: `Board posts for you (@coordinator)${clock}:\n\n${entries.map(formatEntry).join("\n\n")}`,
+					content: [
+						`Board posts for you (@coordinator)${clock}:`,
+						entries.map(formatEntry).join("\n\n"),
+						...(wake ? [wake] : []),
+					].join("\n\n"),
 					display: true,
 				},
 				triggerTurn ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" },
@@ -495,6 +502,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			return [
 				...(prompt ? [prompt, "\n\n"] : []),
 				`Started swarm ${plan.id} (${swarm.runId}). Briefs are posted as #${briefs[0]}–#${briefs.at(-1)}; the board is ${snap.plan.boardPath}.`,
+				"Members are starting now. Nothing has landed or been verified yet, so the run is not done. Reply in one line and end your turn; members' posts will wake you.",
 				"Members will @mention you on the board, and their posts arrive here as messages. Use post_message to relay the user's instructions (mention the member) and read_board to catch up.",
 				...(prompt.includes(rule) ? [] : [rule]),
 				`Propose the merge${policy.merge === "user" ? " for the user to run" : ""} in swarm_finish's summary. Do not edit the members' files yourself.`,
@@ -582,7 +590,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			}),
 			async execute(_id, params) {
 				const e = needLive().post(params);
-				return { content: text(`Posted #${e.seq}${e.to.length ? ` to @${e.to.join(", @")}` : ""}.`), details: {} };
+				return { content: text(postedText(e)), details: {} };
 			},
 		});
 

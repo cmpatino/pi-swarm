@@ -1,6 +1,6 @@
 # SWARM.md
 
-SWARM.md is the prompt layer of a swarm. Its sections make up each member's prompt, the message that wakes a member, the run's keep-going, time-warning and final messages, and the descriptions of the board tools. The extension ships a default, [src/prompts/SWARM.md](../src/prompts/SWARM.md), adapted from the team's [aops-math prompt](https://github.com/huggingface/legion/blob/61db7a0e3ff286648971bf15ba2963336cb37978/experiments/aops-math/team.md) for coding work.
+SWARM.md is the prompt layer of a swarm. Its sections make up each member's prompt, the messages that wake a member or the coordinator, the run's keep-going, time-warning and final messages, and the descriptions of the board tools. The extension ships a default, [src/prompts/SWARM.md](../src/prompts/SWARM.md), adapted from the team's [aops-math prompt](https://github.com/huggingface/legion/blob/61db7a0e3ff286648971bf15ba2963336cb37978/experiments/aops-math/team.md) for coding work.
 
 ## Where it comes from
 
@@ -24,6 +24,7 @@ Each `## name` heading starts a section. Text before the first heading is a comm
 | `board`                                                      | Every member's prompt: how to use the board tools                                                                     |
 | `role: coordinator`, `role: worker`, `role: verifier`        | The role's part of the prompt. The coordinator gets its prompt when the swarm starts                                  |
 | `wake`                                                       | Sent with the post numbers each time a post wakes a member                                                            |
+| `wake: coordinator`                                          | Sent after the board posts that wake the coordinator: the finish rule (`{{finish}}`) and what to do next              |
 | `keep-going`                                                 | Sent to the coordinator when every member is parked and time is left (policy `keepGoing`)                             |
 | `time-warning`                                               | Posted to everyone `warnMinutes` before a timed run ends (policy `timeLimitMinutes`)                                  |
 | `final`                                                      | Posted to everyone when a timed run ends; members then get `finalMinutes` to land work                                |
@@ -45,6 +46,7 @@ Placeholders, written `{{name}}`:
 | `coordinator`, `verifier`, `workers` | Those members' ids (`workers` as `@a, @b`)                                                     |
 | `minutes`                            | Minutes left, in `time-warning`                                                                |
 | `finish`                             | The coordinator's rule for `swarm_finish` (see below)                                          |
+| `finish_now`                         | What the coordinator does on a sign-off: finish now, or in a timed run not yet (see below)     |
 
 ## Board rules
 
@@ -60,7 +62,7 @@ The board's limits live in the policy (`.pi/swarm.json`) next to the run's timin
 }
 ```
 
-With `timeLimitMinutes`, the work is not done while time remains. The coordinator's prompt states the minutes left (`{{finish}}`), and so do the board posts that wake it. `swarm_finish` is refused until the last `warnMinutes`: the refusal carries the `keep-going` section. The coordinator can finish earlier only by naming a blocker that stops all useful work (`swarm_finish`'s `blocker`); the blocker goes on the board and into `results.json` (`earlyFinish`). Without a time limit, `{{finish}}` is the old rule: finish once the verifier has signed off.
+With `timeLimitMinutes`, the work is not done while time remains. The coordinator's prompt states the minutes left (`{{finish}}`), and so do the board posts that wake it, with `wake: coordinator`; before the last `warnMinutes`, its `{{finish_now}}` says not to finish on a sign-off yet. `swarm_finish` is refused until the last `warnMinutes`: the refusal carries the `keep-going` section, and the same refusal twice in one coordinator turn ends the turn. The coordinator can finish earlier only by naming a blocker that stops all useful work (`swarm_finish`'s `blocker`); the blocker goes on the board and into `results.json` (`earlyFinish`). Without a time limit, `{{finish}}` is the old rule: finish once the verifier has signed off.
 
 In any run, `swarm_finish` is also refused while the work is not done: while a member's turn is in progress, while no member commit is on the team branch, or until the verifier has signed off with a `result` post to @coordinator naming the branch's latest commit (its SHA). In subfolder mode it is refused while a worker's folder is empty or it has not handed off (a `result`, or a post to the verifier), or until the verifier has signed off with a `result` post to @coordinator after the last handoff; an edit to the workers' folders after the sign-off undoes it. The refusal lists what is missing. The same refusal twice in one coordinator turn ends the turn, and the coordinator is woken when every member has ended its turn. A `blocker` overrides these checks too, and `earlyFinish.unmet` records what was missing. Only one `swarm_finish` is accepted. It gives members' turns in progress up to 10 seconds to end before it stops them.
 

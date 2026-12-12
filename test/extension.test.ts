@@ -35,6 +35,8 @@ function fakeFactory(
 		endOnItsOwn?: () => void;
 		leftMs?: number;
 		refusal?: { refused: string; endTurn?: boolean };
+		/** SWARM.md's wake: coordinator, as the controller renders it; unset, the fake has none. */
+		wake?: string;
 	} = {},
 ): SwarmFactory {
 	return (opts) => {
@@ -96,6 +98,7 @@ function fakeFactory(
 			recordCoordinatorUsage: (u) => {
 				log.push(`usage ${u.costUsd}`);
 			},
+			...(seen.wake !== undefined ? { coordinatorWake: () => seen.wake! } : {}),
 		};
 		return swarm;
 	};
@@ -249,6 +252,10 @@ describe("extension wiring", () => {
 		expect(f.selects[0]?.[0]).toMatch(/^Start/);
 		expect(f.log).toContain("start gguf-peek");
 		expect(r.content[0]?.text).toMatch(/Started swarm gguf-peek/);
+		// The coordinator is told the run is not done yet, so it ends its turn instead of finishing.
+		expect(r.content[0]?.text).toContain(
+			"Members are starting now. Nothing has landed or been verified yet, so the run is not done. Reply in one line and end your turn",
+		);
 		expect(f.widgets.get("swarm-tray")).toBeTypeOf("function");
 		expect(f.status.get("swarm")).toContain("gguf-peek");
 		expect(f.active()).toEqual(expect.arrayContaining(["post_message", "read_board", "swarm_finish"]));
@@ -292,6 +299,39 @@ describe("extension wiring", () => {
 			{ triggerTurn: false },
 		);
 		expect(f.messages.at(-1)?.content).toMatch(/^Board posts for you \(@coordinator\):/);
+		// Without a wake: coordinator section from the swarm, the posts still carry the finish rule.
+		expect(f.messages.at(-1)?.content).toMatch(/signed off\n\nCall swarm_finish when @verifier has signed off\.$/);
+	});
+
+	it("board posts that wake the coordinator end with SWARM.md's wake: coordinator", async () => {
+		const f = fakePi();
+		f.seen.wake =
+			"Call swarm_finish when @verifier has signed off. If a post above is @verifier's sign-off, call swarm_finish now.";
+		await f.swarmPlan();
+		f.seen.opts!.onCoordinatorMention!(
+			[
+				{
+					seq: 9,
+					ts: 0,
+					from: "verifier",
+					to: ["coordinator"],
+					kind: "result",
+					text: "@coordinator signed off on abc1234",
+				},
+			],
+			{ triggerTurn: true },
+		);
+		const content = f.messages.at(-1)?.content ?? "";
+		expect(content).toMatch(/^Board posts for you \(@coordinator\):\n\n/);
+		expect(content).toContain("signed off on abc1234");
+		expect(content.endsWith(`\n\n${f.seen.wake}`)).toBe(true);
+		// A project that switches the section off gets the posts alone.
+		f.seen.wake = "";
+		f.seen.opts!.onCoordinatorMention!(
+			[{ seq: 10, ts: 0, from: "worker-1", to: ["coordinator"], kind: "message", text: "@coordinator question" }],
+			{ triggerTurn: true },
+		);
+		expect(f.messages.at(-1)?.content).toMatch(/question$/);
 	});
 
 	it("coordinator turns are reported to the running swarm", async () => {
