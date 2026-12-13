@@ -22,15 +22,25 @@ export interface GuardContext {
 	own?: string;
 	/** The run's team branch, `swarm/<run-id>/main`. */
 	team?: string;
+	/**
+	 * Every member's own branch in this run. Only its owner may check it out, reset or delete it.
+	 * When unset, every existing branch of the run other than the member's own counts as a teammate's.
+	 */
+	branches?: string[];
 	env?: NodeJS.ProcessEnv;
 	/** Whether `name` is a local branch (refs/heads/<name>). Defaults to asking git in `cwd`. */
 	isBranch?: (name: string) => boolean;
 }
 
-/** One simple command: its words (quotes removed) and the files its redirections write. */
+/**
+ * One simple command: its words (quotes removed), the files its redirections write, and the
+ * subshells it runs in (outermost first; empty in the command's own shell). A `cd` changes the
+ * folder only for later commands of the same subshell.
+ */
 interface Simple {
 	words: Word[];
 	writes: Word[];
+	shell: number[];
 }
 
 /** A word after quote removal. `dynamic`: it has a command substitution or a variable not expanded. */
@@ -39,28 +49,47 @@ interface Word {
 	dynamic: boolean;
 }
 
-const SEPARATORS = new Set(["&&", "||", ";", "|", "&", "\n", "(", ")", "|&", ";;"]);
+const SEPARATORS = new Set(["&&", "||", ";", "\n", ";;"]);
 
 /**
- * Split a bash command into simple commands. Handles quotes, escapes, comments, redirections,
- * here-documents (skipped), and `$(...)` / backticks (their inner commands are returned too, in
- * `nested`). Variables are expanded from `vars` when known; others leave the word dynamic.
+ * Split a bash command into simple commands, in the order bash runs them. Handles quotes, escapes,
+ * comments, redirections, here-documents (skipped), and `$(...)` / backticks (their inner commands
+ * come first, as they run first). `( ... )`, command substitutions and each side of a pipe or `&`
+ * run in a subshell of their own, which each command's `shell` records. Variables are expanded
+ * from `vars` when known; others leave the word dynamic.
  */
-export function parseBash(src: string, vars: Record<string, string | undefined> = {}): Simple[] {
+export function parseBash(
+	src: string,
+	vars: Record<string, string | undefined> = {},
+	ids = { next: 0 },
+	outer: number[] = [],
+): Simple[] {
 	const out: Simple[] = [];
-	let cur: Simple = { words: [], writes: [] };
+	const stack = [...outer];
+	let cur: Simple = { words: [], writes: [], shell: [] };
 	let i = 0;
 	const heredocs: string[] = [];
 	let pendingWrite = false;
 	let pendingSkip = false;
 	let pendingHeredoc: "" | "<<" | "<<-" = "";
-	const flush = () => {
-		if (cur.words.length || cur.writes.length) out.push(cur);
-		cur = { words: [], writes: [] };
+	/** The command now ending is the right side of a pipe: it runs in a subshell. */
+	let piped = false;
+	const sub = () => [...stack, ++ids.next];
+	/** End the current command; true when it had words. `bg`: a pipe or `&` follows it. */
+	const flush = (bg = false): boolean => {
+		const had = cur.words.length > 0 || cur.writes.length > 0;
+		if (had) {
+			cur.shell = piped || bg ? sub() : [...stack];
+			out.push(cur);
+		}
+		cur = { words: [], writes: [], shell: [] };
+		piped = bg;
 		// A redirection with no word before an operator: `<(cmd)` and `>(cmd)` are process substitutions.
 		pendingWrite = false;
 		pendingSkip = false;
+		return had;
 	};
+	const nested = (inner: string) => out.push(...parseBash(inner, vars, ids, sub()));
 	const push = (w: Word) => {
 		if (pendingHeredoc) {
 			heredocs.push(`${pendingHeredoc === "<<-" ? "-" : ""}${w.text}`);
@@ -88,7 +117,7 @@ export function parseBash(src: string, vars: Record<string, string | undefined> 
 				k++;
 			}
 		}
-		out.push(...parseBash(src.slice(j, k - 1), vars));
+		nested(src.slice(j, k - 1));
 		return k;
 	};
 	while (i < src.length) {
@@ -132,8 +161,13 @@ export function parseBash(src: string, vars: Record<string, string | undefined> 
 			i += pendingHeredoc.length;
 			continue;
 		}
-		if (two === "&&" || two === "||" || two === ";;" || two === "|&") {
+		if (two === "&&" || two === "||" || two === ";;") {
 			flush();
+			i += 2;
+			continue;
+		}
+		if (two === "|&") {
+			flush(true);
 			i += 2;
 			continue;
 		}
@@ -147,6 +181,23 @@ export function parseBash(src: string, vars: Record<string, string | undefined> 
 			}
 			if (fd[2]!.startsWith(">")) pendingWrite = true;
 			else pendingSkip = true;
+			continue;
+		}
+		if (c === "|" || c === "&") {
+			flush(true);
+			i++;
+			continue;
+		}
+		if (c === "(") {
+			flush();
+			stack.push(++ids.next);
+			i++;
+			continue;
+		}
+		if (c === ")") {
+			flush();
+			if (stack.length > outer.length) stack.pop();
+			i++;
 			continue;
 		}
 		if (SEPARATORS.has(c)) {
@@ -182,7 +233,7 @@ export function parseBash(src: string, vars: Record<string, string | undefined> 
 						dynamic = true;
 					} else if (d === "`") {
 						const e = src.indexOf("`", i + 1);
-						out.push(...parseBash(src.slice(i + 1, e < 0 ? src.length : e), vars));
+						nested(src.slice(i + 1, e < 0 ? src.length : e));
 						i = e < 0 ? src.length : e + 1;
 						dynamic = true;
 					} else if (d === "$") {
@@ -205,7 +256,7 @@ export function parseBash(src: string, vars: Record<string, string | undefined> 
 				dynamic = true;
 			} else if (ch === "`") {
 				const e = src.indexOf("`", i + 1);
-				out.push(...parseBash(src.slice(i + 1, e < 0 ? src.length : e), vars));
+				nested(src.slice(i + 1, e < 0 ? src.length : e));
 				i = e < 0 ? src.length : e + 1;
 				dynamic = true;
 			} else if (ch === "$") {
@@ -228,11 +279,16 @@ export function parseBash(src: string, vars: Record<string, string | undefined> 
 	return out;
 }
 
+/** Stands for $PWD in a parsed word until the folder the command runs in is known. */
+const PWD_MARK = "\u0000PWD\u0000";
+
 /** Devices a command may write to wherever it runs. */
 const DEVICES = /^\/dev\/(null|stdout|stderr|tty|fd\/\d+)$/;
 
 /** Wrappers that run the rest of their words as a command. */
 const WRAPPERS = new Set(["command", "builtin", "exec", "nohup", "time", "nice", "sudo", "doas", "stdbuf"]);
+/** Shell words that may come before a command: `if cd x; then ...`, `{ cd x; }`, `! git ...`. */
+const RESERVED = new Set(["!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until"]);
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 /** Commands whose every operand is a file they change. */
 const CHANGES_ALL = new Set(["rm", "rmdir", "mkdir", "touch", "truncate", "shred", "unlink"]);
@@ -257,8 +313,11 @@ const operands = (words: Word[]) => {
  * refuses: changing folder (cd, pushd, git -C) out of the workspace and scratch folder; writing
  * files outside them (redirections, tee, cp, mv, rm, mkdir, touch and the like); overriding where
  * git works (GIT_DIR, --git-dir, --work-tree); and, for a member with a worktree, git commands that
- * check out another branch, move or delete a branch outside the run's namespace, push or fetch
- * into one, write git config, use the stash (shared with the user's checkout), or change worktrees.
+ * put its checkout on any branch but its own (a read-only member's stays detached), create, reset
+ * or delete the team's, a teammate's or a branch outside the run, push anything but a fast-forward
+ * to the team branch, write the shared config (git config, remotes, upstreams, submodule init),
+ * use the stash (shared with the user's checkout), or change worktrees. A read-only member pushes
+ * nothing.
  */
 export function bashRefusal(command: string, ctx: GuardContext): string | undefined {
 	const env = ctx.env ?? process.env;
@@ -281,19 +340,26 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 				return false;
 			}
 		});
+	/** The folder the command being checked runs in; undefined when it cannot be told (`cd -`). */
 	let at: string | undefined = ctx.cwd;
-	const vars = () => ({
+	// $PWD is resolved when each command runs, not when the whole line is read.
+	const vars = {
 		HOME: home,
 		TMPDIR: env.TMPDIR,
 		TMP: env.TMP,
 		TEMP: env.TEMP,
 		PI_SWARM_SCRATCH: env.PI_SWARM_SCRATCH,
-		PWD: at,
-	});
+		PWD: PWD_MARK,
+	};
+	const shown = (w: Word) => w.text.replaceAll(PWD_MARK, "$PWD");
 	/** The absolute path a word names, or undefined when it cannot be told (a variable, `cd -`). */
 	const pathOf = (w: Word): string | undefined => {
 		if (w.dynamic) return undefined;
 		let p = w.text;
+		if (p.includes(PWD_MARK)) {
+			if (at === undefined) return undefined;
+			p = p.replaceAll(PWD_MARK, at);
+		}
 		if (p === "~") p = home;
 		else if (p.startsWith("~/")) p = home + p.slice(1);
 		else if (p.startsWith("~")) return undefined;
@@ -308,14 +374,28 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 	const writeRefusal = (w: Word, what: string): string | undefined => {
 		const abs = pathOf(w);
 		if (abs === undefined || allowed(abs)) return undefined;
-		return `Refused: ${what} ${w.text} is outside ${where}. Write files only there: put temporary files in $TMPDIR, not /tmp, and name project files by their path relative to your workspace.`;
+		return `Refused: ${what} ${shown(w)} is outside ${where}. Write files only there: put temporary files in $TMPDIR, not /tmp, and name project files by their path relative to your workspace.`;
 	};
 
+	/**
+	 * Check a command line run by the current shell. Each subshell starts in the folder its parent
+	 * was in when it started, and its cd never changes its parent's folder.
+	 */
 	const check = (src: string): string | undefined => {
-		for (const s of parseBash(src, vars())) {
+		const folders = new Map<string, string | undefined>([["", at]]);
+		for (const s of parseBash(src, vars)) {
+			const key = s.shell.join(".");
+			if (!folders.has(key)) {
+				let up = s.shell.slice(0, -1);
+				while (!folders.has(up.join("."))) up = up.slice(0, -1);
+				folders.set(key, folders.get(up.join(".")));
+			}
+			at = folders.get(key);
 			const why = checkSimple(s);
+			folders.set(key, at);
 			if (why) return why;
 		}
+		at = folders.get("");
 		return undefined;
 	};
 
@@ -329,6 +409,10 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 		for (;;) {
 			const w = words[0];
 			if (!w) return undefined;
+			if (RESERVED.has(w.text)) {
+				words = words.slice(1);
+				continue;
+			}
 			const assign = /^(\w+)=/.exec(w.text);
 			if (assign) {
 				if (GIT_PIN.test(assign[1]!)) return pinRefusal();
@@ -366,7 +450,12 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 		if (SHELLS.has(name) || name === "eval") {
 			const k = args.findIndex((a) => a.text === "-c" || /^-\w*c$/.test(a.text));
 			const script = name === "eval" ? args.map((a) => a.text).join(" ") : k >= 0 ? args[k + 1]?.text : undefined;
-			return script === undefined ? undefined : check(script);
+			if (script === undefined) return undefined;
+			// A child shell's cd ends with it; eval runs in this shell.
+			const parent = at;
+			const why = check(script);
+			if (name !== "eval") at = parent;
+			return why;
 		}
 		if (name === "cd" || name === "pushd") {
 			const target = operands(args)[0];
@@ -380,7 +469,7 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 				return undefined;
 			}
 			if (!allowed(abs))
-				return `Refused: cd ${target?.text ?? ""} leaves ${where}. Run every command there; to read files elsewhere, name them by path (cat <path>), and to see another commit use git show <sha>:<file> or git checkout --detach <sha> in your own workspace.`.replace(
+				return `Refused: cd ${target ? shown(target) : ""} leaves ${where}. Run every command there; to read files elsewhere, name them by path (cat <path>), and to see another commit use git show <sha>:<file> or git checkout --detach <sha> in your own workspace.${latestHint()}`.replace(
 					"cd  ",
 					"cd ",
 				);
@@ -425,29 +514,63 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 	const pinRefusal = () =>
 		`Refused: git is pinned to your own checkout (${ctx.cwd}) for this run; do not override GIT_DIR, GIT_WORK_TREE, --git-dir or --work-tree. Run git in your workspace.`;
 
+	const nameOf = (ref: string) => ref.replace(/^\+/, "").replace(/^refs\/heads\//, "");
 	const inRun = (ref: string) => {
-		const b = ref.replace(/^\+/, "").replace(/^refs\/heads\//, "");
+		const b = nameOf(ref);
 		return ctx.refs !== undefined && b.startsWith(ctx.refs) && b.length > ctx.refs.length;
 	};
+	/** The team branch or a teammate's: only landing pushes (fast-forwards) may move the team branch. */
+	const theirs = (b: string) =>
+		b === ctx.team || (inRun(b) && b !== ctx.own && (ctx.branches ? ctx.branches.includes(b) : isBranch(b)));
+	/** A branch this member may create, reset or delete: its own, or another of the run's that is nobody else's. */
+	const mine = (ref: string) => {
+		const b = nameOf(ref);
+		return b === ctx.own || (inRun(b) && !theirs(b));
+	};
+	const team = ctx.team ?? `${ctx.refs}main`;
+	const detachCmd = `git checkout --detach ${team}`;
 	const branchRule = () =>
-		ctx.own ? `Stay on your branch ${ctx.own}` : "Keep your checkout detached: you check commits, you do not commit";
+		ctx.own
+			? `Stay on your branch ${ctx.own}`
+			: `Keep your checkout detached: you check commits, you do not commit. To test the team's latest commit, run ${detachCmd} (${team} is a branch, not a folder), run the tests, then sign off naming the SHA that git rev-parse HEAD prints`;
+	/** For a read-only member: the one way to test what the team landed. */
+	const latestHint = () =>
+		ctx.refs && !ctx.own
+			? ` To test the team's latest commit, run ${detachCmd} in your workspace: ${team} is a branch, not a folder.`
+			: "";
 	const lookRule = "to look at another commit use git show <sha>:<file>, or git checkout --detach <sha>";
+	const notMine = (what: string, b: string) =>
+		`Refused: ${what} would change ${b}, which is ${
+			b === ctx.team
+				? "the team branch: work lands on it only by git push . HEAD:<it>, which fast-forwards"
+				: theirs(b)
+					? "a teammate's branch"
+					: `not one of this run's branches (${ctx.refs}…)`
+		}. ${branchRule()}.`;
+	/** Putting the checkout on branch `b` (creating or resetting it first, perhaps): only the member's own. */
+	const attach = (sub: string, b: string): string | undefined => {
+		const name = nameOf(b);
+		if (ctx.own && name === ctx.own) return undefined;
+		const why = ctx.own
+			? `would move your checkout off your branch ${ctx.own}`
+			: "would put your detached checkout on a branch";
+		return `Refused: git ${sub} ${b} ${why}${inRun(name) ? "" : `, and ${name} is not one of this run's branches (${ctx.refs}…)`}. ${branchRule()}; ${lookRule}.${name === ctx.team ? ` Never check out ${ctx.team}: a checked-out branch refuses everyone's pushes.` : ""}`;
+	};
+	const sharedConfig = (what: string) =>
+		`Refused: ${what} writes the repository's config, which the user's checkout shares. Leave git's settings, remotes and upstreams as they are: land work with git push . HEAD:${team}, and if the push is refused, rebase and try again, or ask on the board.`;
 
 	const gitRefusal = (all: Word[]): string | undefined => {
 		// Global options before the subcommand.
 		let k = 0;
-		const cfg: string[] = [];
 		while (k < all.length && all[k]!.text.startsWith("-")) {
 			const t = all[k]!.text;
 			if (t === "-C") {
 				const abs = all[k + 1] ? pathOf(all[k + 1]!) : undefined;
 				if (abs !== undefined && !allowed(abs))
-					return `Refused: git -C ${all[k + 1]!.text} is outside ${where}. Git works only on your own checkout in this run: read other commits with git show <ref>:<file> or git log <ref>.`;
+					return `Refused: git -C ${shown(all[k + 1]!)} is outside ${where}. Git works only on your own checkout in this run: read other commits with git show <ref>:<file> or git log <ref>.`;
 				k += 2;
-			} else if (t === "-c") {
-				cfg.push(all[k + 1]?.text ?? "");
-				k += 2;
-			} else if (/^--(git-dir|work-tree)(=|$)/.test(t)) return pinRefusal();
+			} else if (t === "-c") k += 2;
+			else if (/^--(git-dir|work-tree)(=|$)/.test(t)) return pinRefusal();
 			else if (t === "--namespace" || t === "--exec-path" || t === "--config-env") k += t.includes("=") ? 1 : 2;
 			else k++;
 		}
@@ -455,7 +578,8 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 		const args = all.slice(k + 1);
 		if (!sub || ctx.refs === undefined) return undefined;
 		const ops = operands(args).map((w) => w.text);
-		const has = (...flags: string[]) => args.some((a) => flags.includes(a.text));
+		const has = (...flags: string[]) =>
+			args.some((a) => flags.includes(a.text) || flags.some((f) => f.endsWith("=") && a.text.startsWith(f)));
 
 		if (sub === "checkout" || sub === "switch") {
 			const dd = args.findIndex((a) => a.text === "--");
@@ -463,20 +587,44 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 			// Restoring files (`git checkout [<tree-ish>] -- <paths>`) leaves HEAD where it is.
 			if (sub === "checkout" && dd >= 0) return undefined;
 			if (before.some((a) => a.text === "--detach" || (sub === "switch" && a.text === "-d"))) return undefined;
+			// -b/-B/-c/-C/--orphan create (or reset) a branch and check it out.
 			const create = before.findIndex((a) => ["-b", "-B", "-c", "-C", "--orphan"].includes(a.text));
-			if (create >= 0) {
-				const name = before[create + 1]?.text ?? "";
-				return inRun(name)
-					? undefined
-					: `Refused: git ${sub} would make a branch ${name} outside this run's namespace (${ctx.refs}). ${branchRule()}; ${lookRule}.`;
-			}
+			if (create >= 0) return attach(`${sub} ${before[create]!.text}`, before[create + 1]?.text ?? "");
 			const target = operands(before)[0]?.text;
-			if (!target || target === ctx.own || target === "-")
-				return target === "-" ? branchSwitch(sub, target) : undefined;
-			if (sub === "switch" || isBranch(target.replace(/^refs\/heads\//, ""))) return branchSwitch(sub, target);
+			// --track makes a local branch named after the remote one and checks it out.
+			if (target && before.some((a) => a.text === "-t" || a.text === "--track"))
+				return attach(sub, target.replace(/^(refs\/remotes\/)?[^/]+\//, ""));
+			if (!target || target === ctx.own) return undefined;
+			if (target === "-" || sub === "switch" || isBranch(nameOf(target))) return attach(sub, target);
+			return undefined;
+		}
+		if (sub === "rebase") {
+			// `git rebase <upstream> <branch>` checks out <branch> first.
+			const valued = new Set(["--onto", "-s", "--strategy", "-X", "--strategy-option", "-x", "--exec"]);
+			const names: string[] = [];
+			for (let j = 0; j < args.length; j++) {
+				const t = args[j]!.text;
+				if (valued.has(t)) j++;
+				else if (!t.startsWith("-")) names.push(t);
+			}
+			const target = has("--root") ? names[0] : names[1];
+			if (target && target !== ctx.own && isBranch(nameOf(target))) return attach(sub, target);
 			return undefined;
 		}
 		if (sub === "branch") {
+			if (
+				has(
+					"-u",
+					"--set-upstream-to",
+					"--set-upstream-to=",
+					"--unset-upstream",
+					"--edit-description",
+					"-t",
+					"--track",
+					"--track=",
+				)
+			)
+				return sharedConfig("git branch --set-upstream-to, --unset-upstream, --track or --edit-description");
 			const listing = has("--list", "-l", "-a", "-r", "--all", "--remotes", "--show-current");
 			const valued = new Set([
 				"--contains",
@@ -493,52 +641,81 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 				if (valued.has(t)) j++;
 				else if (!t.startsWith("-")) names.push(t);
 			}
-			const changes = has(
-				"-f",
-				"--force",
-				"-m",
-				"-M",
-				"-c",
-				"-C",
-				"-d",
-				"-D",
-				"--delete",
-				"--move",
-				"--copy",
-				"-u",
-				"--set-upstream-to",
-				"--unset-upstream",
-				"--edit-description",
-			);
-			if (!changes && (listing || names.length === 0)) return undefined;
-			// Deleting, renaming or copying names only branches; otherwise a second name is the start point.
-			const named = has("-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy") ? names : names.slice(0, 1);
-			const bad = named.filter((n) => !inRun(n));
-			if (bad.length || (changes && names.length === 0))
-				return `Refused: git branch may create, move or delete only this run's branches (${ctx.refs}…); ${bad.join(", ") || "the current branch"} is not one of them. ${branchRule()}.`;
+			const deletes = has("-d", "-D", "--delete");
+			const moves = has("-m", "-M", "--move");
+			const copies = has("-c", "-C", "--copy");
+			const force = has("-f", "--force");
+			if (!deletes && !moves && !copies && !force && (listing || names.length === 0)) return undefined;
+			if ((moves || force) && names.length === 0)
+				return `Refused: git branch ${moves ? "-m" : "-f"} with no branch name changes the branch you are on. ${branchRule()}.`;
+			// The branches changed: every name deleted; for a move, the old (the current one when only one
+			// name is given) and the new; for a copy, the new; otherwise the one created or reset.
+			const changed = deletes
+				? names
+				: moves
+					? names.length === 1
+						? [ctx.own ?? "HEAD", names[0]!]
+						: names.slice(0, 2)
+					: copies
+						? names.slice(-1)
+						: names.slice(0, 1);
+			for (const b of changed) {
+				if (!mine(b) || ((deletes || moves) && b === ctx.own)) return notMine("git branch", nameOf(b));
+			}
 			return undefined;
 		}
 		if (sub === "update-ref" || sub === "symbolic-ref") {
-			const refs = ops.filter((o) => o.startsWith("refs/") || o === "HEAD");
+			if (sub === "update-ref" && has("--stdin"))
+				return `Refused: git update-ref --stdin changes refs this guard cannot see. ${branchRule()}.`;
 			if (sub === "symbolic-ref" && ops.length < 2 && !has("-d", "--delete")) return undefined;
-			const bad = sub === "symbolic-ref" ? ops.slice(0, 1) : refs.slice(0, 1).filter((r) => !inRun(r));
-			return bad.length
-				? `Refused: git ${sub} may change only this run's branches (refs/heads/${ctx.refs}…), not ${bad[0]}. ${branchRule()}.`
-				: undefined;
+			if (sub === "symbolic-ref")
+				return `Refused: git symbolic-ref would repoint ${ops[0]}. ${branchRule()}; ${lookRule}.`;
+			const ref = ops.find((o) => o.startsWith("refs/") || o === "HEAD");
+			if (!ref || ref === "HEAD") return undefined;
+			if (!ref.startsWith("refs/heads/"))
+				return `Refused: git update-ref may change only this run's branches (refs/heads/${ctx.refs}…), not ${ref}. ${branchRule()}.`;
+			return mine(ref) ? undefined : notMine("git update-ref", nameOf(ref));
 		}
-		if (sub === "push" || sub === "fetch") {
-			if (has("--all", "--mirror", "--branches", "--prune", "--prune-tags"))
-				return `Refused: git ${sub} with --all, --mirror or --prune changes branches outside this run. Name the branch: git push . HEAD:${ctx.team ?? `${ctx.refs}main`}.`;
-			const specs = ops.slice(1);
-			for (const spec of specs) {
+		if (sub === "push" || sub === "fetch" || sub === "pull") {
+			if ((sub === "push" && has("-u")) || has("--set-upstream")) return sharedConfig(`git ${sub} --set-upstream`);
+			if (sub === "pull") return undefined;
+			if (has("--all", "--mirror", "--branches", "--prune", "--prune-tags", "-p"))
+				return `Refused: git ${sub} with --all, --mirror or --prune changes branches outside this run. Name the branch: git push . HEAD:${team}.`;
+			if (sub === "push" && !ctx.own)
+				return `Refused: you check commits; you do not land them. Post failing cases to the commit's owner, or sign off to the coordinator naming the SHA you tested. ${branchRule()}.`;
+			const forced = has("-f", "--force", "--force-with-lease", "--force-with-lease=", "--force-if-includes");
+			const deleting = has("--delete", "-d");
+			for (const spec of ops.slice(1)) {
 				if (sub === "fetch" && !spec.includes(":")) continue;
 				const dst = spec.includes(":") ? spec.slice(spec.lastIndexOf(":") + 1) : spec;
 				if (!dst || dst === "HEAD" || dst.startsWith("refs/tags/") || dst.startsWith("refs/remotes/")) continue;
 				if (sub === "push" && !spec.includes(":") && /^[0-9a-f]{7,40}$/.test(dst)) continue;
-				if (!inRun(dst) || (has("--delete", "-d") && dst === ctx.team))
-					return `Refused: git ${sub} would update ${dst}, which is not one of this run's branches (${ctx.refs}…). Land work with git push . HEAD:${ctx.team ?? `${ctx.refs}main`}; if the push is refused, rebase and try again, or ask on the board.`;
+				const b = nameOf(dst);
+				if (!inRun(b))
+					return `Refused: git ${sub} would update ${dst}, which is not one of this run's branches (${ctx.refs}…). Land work with git push . HEAD:${team}; if the push is refused, rebase and try again, or ask on the board.`;
+				// Landing on the team branch: a fast-forward only, never forced or deleted.
+				if (b === ctx.team && !forced && !deleting && !spec.startsWith("+") && !spec.startsWith(":")) continue;
+				if (!mine(b) || (b === ctx.own && deleting))
+					return b === ctx.team
+						? `Refused: git ${sub} would force, delete or rewrite ${b}, and landed work would be lost. Land work only with git push . HEAD:${b}; if it is refused, rebase onto ${b} and push again.`
+						: notMine(`git ${sub}`, b);
 			}
 			return undefined;
+		}
+		if (sub === "remote") {
+			const verb = ops[0];
+			if (verb === undefined || ["show", "get-url"].includes(verb)) return undefined;
+			return sharedConfig(`git remote ${verb}`);
+		}
+		if (sub === "submodule") {
+			const verb = ops[0];
+			if (verb === undefined || ["status", "summary", "foreach"].includes(verb)) return undefined;
+			if (verb === "update" && !has("--init")) return undefined;
+			return sharedConfig(`git submodule ${verb}${verb === "update" ? " --init" : ""}`);
+		}
+		if (sub === "sparse-checkout") {
+			if (ops[0] === undefined || ops[0] === "list") return undefined;
+			return sharedConfig(`git sparse-checkout ${ops[0]}`);
 		}
 		if (sub === "config") {
 			const reads = has(
@@ -565,7 +742,7 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 			const verb = ops[0];
 			if (verb === "get" || verb === "list") return undefined;
 			if (!writes && (reads || ops.length <= 1)) return undefined;
-			return "Refused: git config would change the repository's settings, which the user's checkout shares. Leave git's settings as they are; if a push is refused, rebase and try again, or ask on the board.";
+			return sharedConfig("git config");
 		}
 		if (sub === "stash") {
 			const verb = ops[0];
@@ -579,10 +756,6 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 		}
 		return undefined;
 	};
-
-	const branchSwitch = (sub: string, target: string) =>
-		`Refused: git ${sub} ${target} would move your checkout off ${ctx.own ? `your branch ${ctx.own}` : "its detached commit"}. ${branchRule()}; ${lookRule}.${target.replace(/^refs\/heads\//, "") === ctx.team ? team() : ""}`;
-	const team = () => ` Never check out ${ctx.team}: a checked-out branch refuses everyone's pushes.`;
 
 	return check(command);
 }

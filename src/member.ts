@@ -26,6 +26,8 @@ export const ENV = {
 	own: "PI_SWARM_OWN_BRANCH",
 	/** The run's team branch. */
 	team: "PI_SWARM_TEAM_BRANCH",
+	/** Every member's own branch, space-separated: only its owner may move it. */
+	branches: "PI_SWARM_BRANCHES",
 } as const;
 
 /** A tool's description, snippet and guidelines: SWARM.md's text over the built-in one. */
@@ -106,6 +108,7 @@ export default function memberExtension(pi: ExtensionAPI): void {
 				refs: env[ENV.refs] || undefined,
 				own: env[ENV.own] || undefined,
 				team: env[ENV.team] || undefined,
+				branches: env[ENV.branches]?.split(" ").filter(Boolean),
 			});
 			return why ? { block: true, reason: why } : undefined;
 		}

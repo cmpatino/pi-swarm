@@ -76,11 +76,11 @@ describe("bashRefusal: what the recorded runs did", () => {
 
 	it("refuses checking out a branch that is not the member's own, the team branch above all", () => {
 		expect(refused(`git checkout ${team}`, verifier)).toMatch(
-			/move your checkout off its detached commit.*git checkout --detach <sha>.*Never check out swarm\/.*\/main/,
+			/put your detached checkout on a branch.*run git checkout --detach swarm\/.*\/main .*Never check out swarm\/.*\/main/,
 		);
 		expect(refused("git checkout main")).toMatch(/Stay on your branch swarm\/.*\/worker-2/);
 		expect(refused(`git switch ${team}`)).toMatch(/Refused/);
-		expect(refused("git checkout -b temp-main ce1af49")).toMatch(/outside this run's namespace/);
+		expect(refused("git checkout -b temp-main ce1af49")).toMatch(/temp-main is not one of this run's branches/);
 	});
 
 	it("refuses changing git's settings and pushing to a branch outside the run", () => {
@@ -89,9 +89,9 @@ describe("bashRefusal: what the recorded runs did", () => {
 		expect(refused("git push . HEAD:main")).toMatch(/would update main/);
 		expect(refused("git push origin HEAD:refs/heads/main")).toMatch(/would update refs\/heads\/main/);
 		expect(refused("git fetch . HEAD:main")).toMatch(/would update main/);
-		expect(refused("git branch -f main HEAD")).toMatch(/main is not one of them/);
+		expect(refused("git branch -f main HEAD")).toMatch(/change main, which is not one of this run's branches/);
 		expect(refused("git branch -D temp-main")).toMatch(/temp-main/);
-		expect(refused("git update-ref refs/heads/main HEAD")).toMatch(/not refs\/heads\/main/);
+		expect(refused("git update-ref refs/heads/main HEAD")).toMatch(/change main, which is not one of this run/);
 		expect(refused("git stash")).toMatch(/stash is shared/);
 		expect(refused("git worktree remove ../worker-1")).toMatch(/git worktree remove/);
 	});
@@ -150,5 +150,169 @@ describe("bashRefusal: what members still do", () => {
 		expect(refused("git checkout main && git config a.b c", folder)).toBeUndefined();
 		expect(refused(`cd ${root}`, folder)).toMatch(/leaves/);
 		expect(refused("echo x > /tmp/x", folder)).toMatch(/outside/);
+	});
+});
+
+describe("bashRefusal: branches only their owner may move", () => {
+	const teammate = `swarm/${run}/worker-1`;
+	const own = `swarm/${run}/worker-2`;
+	// The controller passes every member's own branch; a branch a member made itself is not one.
+	const listed: GuardContext = {
+		...worker,
+		branches: [teammate, own],
+		isBranch: (b) => branches.has(b) || b === `${own}-fix`,
+	};
+	const listedVerifier: GuardContext = { ...listed, cwd: verifierWs, own: undefined };
+
+	it("refuses the verifier every form that puts its checkout on a branch, or creates or resets one", () => {
+		for (const cmd of [
+			`git checkout -b ${team}`,
+			`git checkout -B ${team} HEAD`,
+			`git switch -c ${team}`,
+			`git switch -C ${team}`,
+			`git checkout -B ${teammate}`,
+			`git switch -C ${teammate} ${team}`,
+			`git checkout -b swarm/${run}/verify`,
+			`git checkout ${teammate}`,
+			"git checkout -",
+			"git checkout --track origin/main",
+		]) {
+			expect(refused(cmd, listedVerifier), cmd).toMatch(/Keep your checkout detached/);
+		}
+		for (const cmd of [
+			`git branch -f ${team} HEAD~1`,
+			`git branch -f ${teammate} HEAD`,
+			`git branch -D ${team}`,
+			`git branch -m ${team} x`,
+			`git update-ref refs/heads/${team} HEAD`,
+			`git update-ref refs/heads/${teammate} HEAD`,
+		]) {
+			expect(refused(cmd, listedVerifier), cmd).toMatch(/Refused: git (branch|update-ref) would change swarm\//);
+		}
+		expect(refused(`git push . HEAD:${team}`, listedVerifier)).toMatch(/you do not land them/);
+	});
+
+	it("refuses a worker attaching to, resetting or deleting the team branch or a teammate's", () => {
+		for (const [cmd, why] of [
+			[`git checkout -B ${team}`, /move your checkout off your branch .*Never check out swarm\/.*\/main/],
+			[`git checkout -b ${teammate}`, /move your checkout off your branch/],
+			[`git switch -C ${teammate} HEAD`, /move your checkout off your branch/],
+			[`git rebase ${team} ${teammate}`, /move your checkout off your branch/],
+			[`git branch -f ${team} HEAD`, /change swarm\/.*\/main, which is the team branch/],
+			[`git branch -f ${teammate} HEAD`, /a teammate's branch/],
+			[`git branch -D ${teammate}`, /a teammate's branch/],
+			[`git branch -m ${own}-old`, /Stay on your branch/],
+			[`git update-ref refs/heads/${team} HEAD~1`, /the team branch/],
+			[`git push . +HEAD:${team}`, /force, delete or rewrite/],
+			[`git push -f . HEAD:${team}`, /force, delete or rewrite/],
+			[`git push --force-with-lease . HEAD:${team}`, /force, delete or rewrite/],
+			[`git push . :${team}`, /force, delete or rewrite/],
+			[`git push --delete . ${team}`, /force, delete or rewrite/],
+			[`git push . HEAD:${teammate}`, /a teammate's branch/],
+		] as const) {
+			expect(refused(cmd, listed), cmd).toMatch(why);
+		}
+	});
+
+	it("still lets a worker land, rebase, reset its own branch and use branches it made", () => {
+		for (const cmd of [
+			`git rebase ${team} && git push . HEAD:${team}`,
+			`git push . HEAD:${own}`,
+			`git checkout -B ${own} ${team}`,
+			`git branch -f ${own}-fix HEAD && git branch -D ${own}-fix`,
+			`git branch ${own}-try ${team}`,
+			`git push . HEAD:refs/heads/${own}-fix`,
+			"git reset --hard HEAD~1",
+		]) {
+			expect(refused(cmd, listed), cmd).toBeUndefined();
+		}
+		expect(refused(`git checkout --detach ${team} && git reset --hard ${team}`, listedVerifier)).toBeUndefined();
+	});
+});
+
+describe("bashRefusal: the shared config", () => {
+	it("refuses what the verifier ran in a real run, and every other remote or upstream change", () => {
+		// Recorded (Qwen3.5-9B, 4c2df31): it wrote a [remote "main"] section into the user's .git/config.
+		expect(
+			refused(
+				`git remote add main ../worktrees/worker-2/swarm/${run}/main.git 2>/dev/null; git push main HEAD; git rebase ${team} && git push`,
+				verifier,
+			),
+		).toMatch(/git remote add writes the repository's config, which the user's checkout shares/);
+		expect(refused("git checkout -b verify-branch && git push -u origin verify-branch", verifier)).toMatch(
+			/Keep your checkout detached.*git checkout --detach swarm\/.*\/main/,
+		);
+		for (const cmd of [
+			"git remote set-url origin ../x.git",
+			"git remote rename origin upstream",
+			"git remote remove origin",
+			"git remote rm origin",
+			"git remote prune origin",
+			"git branch --set-upstream-to=origin/main",
+			`git branch --set-upstream-to origin/main swarm/${run}/worker-2`,
+			"git branch -u origin/main",
+			"git branch --unset-upstream",
+			`git push -u . HEAD:swarm/${run}/worker-2`,
+			`git push --set-upstream origin swarm/${run}/worker-2`,
+			"git pull --set-upstream origin main",
+			"git submodule init",
+			"git submodule update --init --recursive",
+			"git submodule sync",
+			"git sparse-checkout set src",
+			"git config --local core.hooksPath x",
+			"git config set user.name x",
+		]) {
+			expect(refused(cmd), cmd).toMatch(/writes the repository's config/);
+		}
+	});
+
+	it("allows reading remotes, upstreams and submodules", () => {
+		for (const cmd of [
+			"git remote -v",
+			"git remote",
+			"git remote show origin",
+			"git remote get-url origin",
+			"git branch -vv",
+			"git submodule status",
+			"git submodule update",
+			"git config --get remote.origin.url",
+		]) {
+			expect(refused(cmd), cmd).toBeUndefined();
+		}
+	});
+});
+
+describe("bashRefusal: folders as bash sees them", () => {
+	it("resolves $PWD where each command runs, and keeps a subshell's cd to itself", () => {
+		for (const cmd of [
+			'cd src && touch "$PWD/../fixture"',
+			"cd src && touch $PWD/../fixture && cat ${PWD}/../fixture",
+			"cd src && (cd .. && npm test); mkdir ../dist",
+			"cd src && bash -c 'cd .. && ls'; mkdir ../dist",
+			"(cd src && make) && touch src/out",
+			"cd src && echo $(cd .. && pwd) > ../where.txt",
+			"if cd src; then touch ../ok; fi",
+			"{ cd src; touch ../ok; }",
+		]) {
+			expect(refused(cmd), cmd).toBeUndefined();
+		}
+	});
+
+	it("still refuses writes that land outside after those rules", () => {
+		expect(refused('cd src && touch "$PWD/../../x"')).toMatch(/touch \$PWD\/\.\.\/\.\.\/x is outside/);
+		expect(refused("(cd src); mkdir ../dist")).toMatch(/mkdir \.\.\/dist is outside/);
+		expect(refused("cd src | cat; mkdir ../dist")).toMatch(/mkdir \.\.\/dist is outside/);
+	});
+});
+
+describe("bashRefusal: the verifier's way to the team's latest commit", () => {
+	it("names git checkout --detach <team branch> when it looks for the team branch as a folder", () => {
+		// Recorded (Qwen3.5-9B, 4c2df31): the verifier tried the branch name as a folder under the run's.
+		expect(refused(`cd ${join(runDir, "main")} && git log --oneline -5`, verifier)).toMatch(
+			new RegExp(
+				`leaves your workspace.*run git checkout --detach ${team} in your workspace: ${team} is a branch, not a folder`,
+			),
+		);
+		expect(refused(`cd ${root}`)).not.toMatch(/is a branch, not a folder/);
 	});
 });
