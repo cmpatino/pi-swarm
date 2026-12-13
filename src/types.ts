@@ -6,7 +6,7 @@ export type MemberId = string;
 export type MemberRole = "coordinator" | "worker" | "verifier" | "monitor";
 
 /**
- * Lifecycle from PLAN.md: working during inference or tools, waiting once settled and
+ * Member lifecycle: working during inference or tools, waiting once settled and
  * parked, stopped after a deliberate abort, killed once the process is terminated.
  * `tool` is a display sub-state of working; `starting` covers spawn; `rules` is the
  * monitor, which never runs inference.

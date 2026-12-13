@@ -24,7 +24,7 @@ export interface BoardStatus {
 	unread: Record<MemberId, number[]>;
 }
 
-/** The seam from docs/ARCHITECTURE.md: a hosted board can replace the local one later. */
+/** The board's storage seam: a hosted board can replace the local one later. */
 export interface BoardBackend {
 	post(author: BoardEntry["from"], message: BoardDraft): Promise<BoardEntry>;
 	read(since: number, reader?: MemberId): Promise<BoardPage>;

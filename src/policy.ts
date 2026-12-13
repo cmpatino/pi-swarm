@@ -1,4 +1,4 @@
-// Product decisions that PLAN.md left open, kept in one place so they are easy to change.
+// Product decisions, kept in one place so they are easy to change.
 // Override any field in `~/.pi/agent/swarm.json` (personal) or `.pi/swarm.json` (project).
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
