@@ -63,3 +63,24 @@ describe("checkoutState and checkoutChanges", () => {
 		expect(checkoutChanges(staged, await checkoutState(root)).join(" ")).toContain("vendor/lib");
 	});
 });
+
+describe("checkoutState in a nested repository with a rename", () => {
+	it("reads a staged rename's source as a path, not as a status entry", async () => {
+		const { root, sub } = dirtySubmodule();
+		writeFileSync(join(sub, "foo.env"), "x\n");
+		writeFileSync(join(sub, ".gitignore"), ".env\n");
+		git(sub, "add", "foo.env", ".gitignore");
+		git(sub, "commit", "-qm", "foo.env");
+		git(sub, "mv", "foo.env", "renamed.env");
+		writeFileSync(join(sub, ".env"), "ignored\n");
+		const before = await checkoutState(root);
+		// An ignored file is not part of the status: changing it changes nothing git reports.
+		writeFileSync(join(sub, ".env"), "ignored, changed\n");
+		expect(checkoutChanges(before, await checkoutState(root))).toEqual([]);
+		// The renamed file itself still counts.
+		appendFileSync(join(sub, "renamed.env"), "y\n");
+		expect(checkoutChanges(before, await checkoutState(root))).toEqual([
+			"changed again (it was already uncommitted): vendor/lib",
+		]);
+	});
+});

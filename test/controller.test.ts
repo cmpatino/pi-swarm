@@ -1,6 +1,6 @@
 // End-to-end tests of the controller with real Pi children and a scripted stub model.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -468,11 +468,15 @@ describe("SwarmController with real Pi children", () => {
 			expect(readFileSync(join(vwt, "test_case.py"), "utf8")).toBe("landed test\n");
 			// What the forced checkout would have destroyed is in the verifier's scratch folder, and the
 			// wake message says where.
-			const kept = join(c.runDir, "scratch", "verifier", "kept", "wake-2");
+			// In a fresh folder of the controller's, under the run's kept/, not in the verifier's scratch.
+			const [name, ...more] = readdirSync(join(c.runDir, "kept", "verifier"));
+			expect(more).toEqual([]);
+			expect(name).toMatch(/^wake-2-/);
+			const kept = join(c.runDir, "kept", "verifier", name!);
 			expect(readFileSync(join(kept, "README.md"), "utf8")).toBe("verifier's edit\n");
 			expect(readFileSync(join(kept, "test_case.py"), "utf8")).toBe("verifier's case\n");
 			expect(existsSync(join(kept, "my_case.py"))).toBe(false);
-			expect(wakeOf(1)).toContain(`were put in ${kept}: README.md, test_case.py.`);
+			expect(wakeOf(1)).toContain(`were put in ${kept}: test_case.py, README.md.`);
 			// Workers' wakes say nothing of it.
 			expect(
 				JSON.stringify(
@@ -481,6 +485,51 @@ describe("SwarmController with real Pi children", () => {
 						.map((r) => r.messages),
 				),
 			).not.toContain("Your checkout is now at");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("tells the verifier and the board when its checkout could not follow the team branch", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const vwt = join(c.runDir, "worktrees", "verifier");
+		const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+		const wakeOf = (turn: number) =>
+			JSON.stringify(mine().find((r) => r.member === "verifier" && r.turn === turn && r.step === 0)?.messages);
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => mine().some((r) => r.member === "verifier" && r.step === 1), 30_000, "verifier parked");
+			const base = g(vwt, "rev-parse", "HEAD");
+			const landed = landFile(cwd, c.branch, "test_case.py", "landed test\n");
+			// Something holds the verifier's index: git cannot check out there.
+			writeFileSync(join(g(vwt, "rev-parse", "--absolute-git-dir"), "index.lock"), "");
+			c.board.postSync("worker-1", { text: `Landed ${landed.slice(0, 7)}, @verifier please check` });
+			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 1), 30_000, "verifier woken");
+			expect(g(vwt, "rev-parse", "HEAD")).toBe(base);
+			expect(wakeOf(1)).toContain(
+				`Your checkout could not be moved to ${landed.slice(0, 7)}, the latest commit of \`${c.branch}\``,
+			);
+			expect(wakeOf(1)).toContain(`it is still at ${base.slice(0, 7)}. Run git checkout --detach ${c.branch} there`);
+			const last = mine()
+				.find((r) => r.member === "verifier" && r.turn === 1 && r.step === 0)!
+				.messages.at(-1);
+			expect(JSON.stringify(last)).not.toContain("Your checkout is now at");
+			expect(
+				c.board.entries.some(
+					(e) =>
+						e.kind === "system" &&
+						e.text.startsWith(`@verifier's checkout could not follow \`${c.branch}\` to ${landed.slice(0, 7)}: `),
+				),
+			).toBe(true);
 		} finally {
 			hook = undefined;
 			await c.stop();
