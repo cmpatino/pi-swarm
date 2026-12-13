@@ -459,7 +459,7 @@ describe("SwarmController with real Pi children", () => {
 			c.board.postSync("worker-1", { text: `Landed ${landed.slice(0, 7)}, @verifier please check` });
 			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 1), 30_000, "verifier woken");
 			expect(wakeOf(1)).toContain(
-				`Your checkout is now at ${landed.slice(0, 7)}, the latest commit of \`${c.branch}\`. Run the tests there; a sign-off must name ${landed.slice(0, 7)}.`,
+				`Your checkout is now at ${landed.slice(0, 7)}, the latest commit of \`${c.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${landed.slice(0, 7)}.`,
 			);
 			expect(g(vwt, "rev-parse", "HEAD")).toBe(landed);
 			expect(() => g(vwt, "symbolic-ref", "-q", "HEAD")).toThrow();

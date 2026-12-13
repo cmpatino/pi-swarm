@@ -1041,7 +1041,7 @@ export class SwarmController implements SwarmSource {
 		});
 		const sha = latest?.head.slice(0, 7);
 		const at = latest
-			? `Your checkout is now at ${sha}, the latest commit of \`${this.branch}\`. Run the tests there; a sign-off must name ${sha}.`
+			? `Your checkout is now at ${sha}, the latest commit of \`${this.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${sha}.`
 			: undefined;
 		const kept = latest?.kept.length
 			? `Before moving it, the files you changed there and your files at paths that commit now tracks were put in ${latest.keptIn}: ${latest.kept.slice(0, 5).join(", ")}${latest.kept.length > 5 ? ` and ${latest.kept.length - 5} more` : ""}.`

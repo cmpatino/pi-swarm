@@ -55,6 +55,15 @@ describe("SWARM.md", () => {
 		const v = memberPrompt(plan, plan.members.find((m) => m.id === "verifier")!, "/tmp/s", p, "b");
 		expect(v).toContain("You never change the program");
 		expect(v).toContain("without file-editing tools");
+		// A Qwen3.5-9B verifier re-implemented the code and tests inline and passed a CLI that read
+		// its filename instead of the file: it runs the committed tests and the real program.
+		expect(v).toContain("Run the committed tests as they are, with the project's own test command.");
+		expect(v).toMatch(/Never rewrite them, or the code they test, in a script of your own/);
+		expect(v).toMatch(/Check each requirement in the goal on the real program.*run the tool on it/);
+		expect(v).toMatch(/If anything fails, do not sign off/);
+		const nv = memberPrompt(plan, plan.members.find((m) => m.id === "verifier")!, "/tmp/s", p, "b", true);
+		expect(nv).toContain("Run their tests as they are");
+		expect(nv).toMatch(/If anything fails, do not sign off/);
 	});
 
 	it("lets a project override sections and tools; an empty section switches it off", () => {
@@ -223,6 +232,13 @@ describe("repo-relative paths", () => {
 
 	it("tells the planner and the coordinator to name files repo-relative", () => {
 		expect(planningPrompt("g")).toMatch(/relative to the repository root.*never by absolute path/);
+		expect(planningPrompt("g")).toMatch(
+			/one verifier\nthat runs the committed tests and checks each requirement of the goal on the real program/,
+		);
+		expect(planningPrompt("g")).toMatch(
+			/"Runs the committed tests as they are on each handed-off commit, then runs the program on a real input/,
+		);
+		expect(planningPrompt("g", { git: false })).toMatch(/"Runs the workers' tests as they are on each handoff/);
 		expect(loadPrompts(dir(), {}).sections["role: coordinator"]).toMatch(/relative to the repository root/);
 	});
 
