@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { bashRefusal, type GuardContext, parseBash } from "../src/guard.ts";
+import { loadPrompts } from "../src/prompts.ts";
 
 const root = mkdtempSync(join(tmpdir(), "swarm-guard-"));
 const run = "wordcount-tool-20261213-193309-1b13";
@@ -338,5 +339,33 @@ describe("bashRefusal: repositories nested in the workspace", () => {
 		// The workspace itself keeps every rule.
 		expect(refused("cd vendor && git checkout main")).toMatch(/Stay on your branch/);
 		expect(refused("git -C vendor checkout main")).toMatch(/Stay on your branch/);
+	});
+});
+
+describe("bashRefusal: the no-git verifier's flow, as its prompt describes it", () => {
+	it("copies the workers' files into its own folder and runs them there; it cannot cd into theirs", () => {
+		const project = mkdtempSync(join(tmpdir(), "swarm-nogit-"));
+		const folders = join(project, ".pi", "swarms", run, "folders");
+		for (const d of ["verifier", "worker-1", "worker-2"]) mkdirSync(join(folders, d), { recursive: true });
+		const own = join(folders, "verifier");
+		const folder: GuardContext = { cwd: own, scratch, env: worker.env };
+		const role = loadPrompts(project, {}).sections["role: verifier (no git)"]!;
+		expect(role).toContain("you cannot cd into theirs");
+		expect(role).toContain(
+			"copy the files it names, code and tests, into your own folder unchanged (`cp <their folder>/<file> .`)",
+		);
+		// The prompt's flow, with real folders: every step is allowed.
+		for (const cmd of [
+			`cp ${join(folders, "worker-1", "wordcount.py")} ${join(folders, "worker-2", "test_wordcount.py")} .`,
+			"python3 -m unittest -v",
+			`printf 'a b\\nc d\\n' > "$TMPDIR/two-lines.txt" && python3 wordcount.py "$TMPDIR/two-lines.txt"`,
+			"printf 'a b\\n' > case.txt && python3 wordcount.py case.txt",
+		]) {
+			expect(refused(cmd, folder), cmd).toBeUndefined();
+		}
+		// What the prompt used to say ("in their folder") is refused.
+		expect(refused(`cd ${join(folders, "worker-1")} && python3 -m unittest -v`, folder)).toMatch(
+			/leaves your workspace/,
+		);
 	});
 });
