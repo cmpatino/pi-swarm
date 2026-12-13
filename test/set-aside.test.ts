@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { setAside } from "../src/controller/git.ts";
+import { mkdirInside, setAside } from "../src/controller/git.ts";
 
 const env = {
 	...process.env,
@@ -121,5 +121,22 @@ describe("setAside", () => {
 		expect(readFileSync(join(aside.dir!, "README.md"), "utf8")).toBe("edited\n");
 		// Nothing to keep: no folder is made.
 		expect((await setAside(wt, head, parent, "wake-3-")).dir).toBeUndefined();
+	});
+
+	it("never makes a folder through a link an earlier entry copied in", () => {
+		const base = realpathSync(mkdtempSync(join(tmpdir(), "swarm-aside-link-")));
+		const dir = join(base, "kept");
+		const outside = join(base, "outside");
+		mkdirSync(dir);
+		mkdirSync(outside);
+		// An earlier entry kept as a relative link that points out of the folder.
+		symlinkSync("../outside", join(dir, "lib"));
+		expect(() => mkdirInside(dir, "lib/sub")).toThrow(/lib is not a folder/);
+		expect(() => mkdirInside(dir, "../outside/sub")).toThrow(/outside/);
+		expect(readdirSync(outside)).toEqual([]);
+		// Real folders are made, and made again without complaint.
+		mkdirInside(dir, "src/deep");
+		mkdirInside(dir, "src/deep");
+		expect(readdirSync(join(dir, "src"))).toEqual(["deep"]);
 	});
 });

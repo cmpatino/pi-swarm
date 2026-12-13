@@ -398,6 +398,22 @@ function lstatIfAny(path: string) {
 }
 
 /**
+ * Make the folder `rel` inside `root`, one component at a time, refusing any component that is
+ * already there as something other than a real folder (a link copied in earlier, say), so nothing
+ * is ever made outside `root`.
+ */
+export function mkdirInside(root: string, rel: string): void {
+	let cur = root;
+	for (const part of rel.split(/[\\/]+/).filter((x) => x && x !== ".")) {
+		if (part === "..") throw new Error(`refusing to make ${rel} outside ${root}`);
+		cur = join(cur, part);
+		const st = lstatSync(cur, { throwIfNoEntry: false });
+		if (!st) mkdirSync(cur);
+		else if (!st.isDirectory()) throw new Error(`refusing to make ${rel} in ${root}: ${part} is not a folder`);
+	}
+}
+
+/**
  * Before a forced checkout of `target` in `worktree`, keep what it would destroy: files changed
  * from HEAD are copied, and untracked or ignored files and folders (a repository of the member's
  * own, say) at a path `target` tracks, needs as a folder, or puts files under, are moved, into a
@@ -437,8 +453,8 @@ export async function setAside(
 			real = realpathSync(dir);
 		}
 		const to = join(dir, p);
-		mkdirSync(dirname(to), { recursive: true });
 		// Only folders made here, inside the fresh one: never follow a link out of it.
+		mkdirInside(dir, dirname(p));
 		if (!inside(real, realpathSync(dirname(to)))) throw new Error(`refusing to keep ${p} outside ${dir}`);
 		cpSync(from, to, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
 		if (move) rmSync(from, { recursive: true, force: true });
