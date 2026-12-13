@@ -120,6 +120,22 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 			{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(home, url) }, stdio: ["pipe", "pipe", "pipe"] },
 		);
 		const selects: string[] = [];
+		// Whether the plan card, briefs included, reached the client while each Start prompt was open.
+		// Like a person, the client reads the card before answering; it gives up after 3 s, since a
+		// card held back until the tool call ends would never arrive first.
+		let card = "";
+		const cardAtPrompt: boolean[] = [];
+		let prompt: { id?: string; options?: string[]; timer: NodeJS.Timeout } | undefined;
+		const hasCard = () => card.includes("Write reader.py; @verifier when done");
+		const answer = () => {
+			if (!prompt) return;
+			clearTimeout(prompt.timer);
+			cardAtPrompt.push(hasCard());
+			child.stdin.write(
+				`${JSON.stringify({ type: "extension_ui_response", id: prompt.id, value: prompt.options?.[0] })}\n`,
+			);
+			prompt = undefined;
+		};
 		let settled = 0;
 		let stderr = "";
 		child.stderr.on("data", (d) => {
@@ -131,19 +147,30 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 			for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
 				const line = buf.slice(0, i);
 				buf = buf.slice(i + 1);
-				let rec: { type?: string; method?: string; id?: string; title?: string; options?: string[] };
+				let rec: {
+					type?: string;
+					method?: string;
+					id?: string;
+					title?: string;
+					options?: string[];
+					toolName?: string;
+					partialResult?: { content?: { text?: string }[] };
+					message?: { customType?: string; content?: string };
+				};
 				try {
 					rec = JSON.parse(line);
 				} catch {
 					continue;
 				}
 				if (rec.type === "agent_settled") settled++;
+				if (rec.type === "tool_execution_update" && rec.toolName === "swarm_plan")
+					card = rec.partialResult?.content?.[0]?.text ?? "";
+				if (rec.type === "message_end" && rec.message?.customType === "swarm-plan") card = rec.message.content ?? "";
 				if (rec.type === "extension_ui_request" && rec.method === "select") {
 					selects.push(rec.title ?? "");
-					child.stdin.write(
-						`${JSON.stringify({ type: "extension_ui_response", id: rec.id, value: rec.options?.[0] })}\n`,
-					);
+					prompt = { id: rec.id, options: rec.options, timer: setTimeout(answer, 3000) };
 				}
+				if (prompt && hasCard()) answer();
 			}
 		});
 		const results = () => {
@@ -169,6 +196,7 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 			}
 			const r = results();
 			expect(selects).toEqual(["Start swarm e2e?"]);
+			expect(cardAtPrompt).toEqual([true]);
 			expect(r).toMatchObject({ swarm: "e2e", outcome: "done", model: "Qwen/Qwen3.8-27B:wafer", pin: "wafer" });
 			expect(r.members["worker-1"].wakes).toBe(1);
 			expect(r.members.verifier.wakes).toBe(1);

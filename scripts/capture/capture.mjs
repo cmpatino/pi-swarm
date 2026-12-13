@@ -272,7 +272,7 @@ async function session(cols, rows, fn) {
 }
 
 const scenes = {
-	// 7a: /swarm <goal> shows the plan and the Start confirmation.
+	// 7a: /swarm <goal> shows the plan card, briefs included, with the Start confirmation.
 	plan: () =>
 		session(148, 42, async () => {
 			writeFileSync(script, JSON.stringify([PLAN_STEP]));
@@ -280,8 +280,7 @@ const scenes = {
 			await waitFor(/Start swarm gguf-peek\?/);
 			await shot("7a-plan", "/swarm <goal> · plan and Start confirmation", 148, 42);
 		}),
-	// The expanded plan card, from the demo fixture: in a live run Pi draws the card only once the
-	// swarm_plan call has returned, after the Start confirmation.
+	// The same card from the demo fixture, which /swarm demo plan sends as a message.
 	card: () =>
 		session(148, 42, async () => {
 			await submit("/swarm demo plan");
