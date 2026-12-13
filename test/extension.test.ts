@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -15,6 +15,11 @@ interface Message {
 	details?: unknown;
 }
 type Renderer = (m: Message, o: { expanded: boolean }, t: unknown) => { render(width: number): string[] } | undefined;
+interface ToolResult {
+	content: { type: "text"; text: string }[];
+	details?: unknown;
+}
+type Lines = { render(width: number): string[] };
 interface Tool {
 	name: string;
 	defaultActive?: boolean;
@@ -22,9 +27,11 @@ interface Tool {
 		id: string,
 		params: unknown,
 		signal: unknown,
-		onUpdate: unknown,
+		onUpdate: ((r: ToolResult) => void) | undefined,
 		ctx: unknown,
-	) => Promise<{ content: { text: string }[] }>;
+	) => Promise<ToolResult>;
+	renderCall?: (args: unknown, theme: unknown, context: unknown) => Lines;
+	renderResult?: (r: ToolResult, o: { expanded: boolean; isPartial: boolean }, t: unknown, c: unknown) => Lines;
 }
 
 // A swarm that only replays fixtures, standing in for the controller.
@@ -104,10 +111,19 @@ function fakeFactory(
 	};
 }
 
+const renderTheme = { ...plainTheme, bg: (_c: string, s: string) => s };
+
 // Renders a sent message the way Pi would, through the extension's registered renderer.
 function renderMessage(f: ReturnType<typeof fakePi>, m: Message, width = 120): string[] {
-	const theme = { ...plainTheme, bg: (_c: string, s: string) => s };
-	return f.renderFns.get(m.customType)?.(m, { expanded: false }, theme)?.render(width) ?? [];
+	return f.renderFns.get(m.customType)?.(m, { expanded: false }, renderTheme)?.render(width) ?? [];
+}
+
+// Renders a tool's row the way Pi's tool box does: its call, then its (partial or final) result.
+function renderTool(t: Tool, args: unknown, r: ToolResult | undefined, isPartial: boolean, width = 120): string[] {
+	const context = { args, state: {}, isPartial, expanded: false, isError: false };
+	const result = r && t.renderResult?.(r, { expanded: false, isPartial }, renderTheme, context);
+	const call = t.renderCall?.(args, renderTheme, context);
+	return [...(call?.render(width) ?? []), ...(result?.render(width) ?? [])];
 }
 
 // A recording stand-in for Pi's ExtensionAPI and context: enough to drive commands and tools.
@@ -121,6 +137,19 @@ function fakePi() {
 	let activeTools = ["read", "bash"];
 	const handlers = new Map<string, (e: unknown, ctx: unknown) => void>();
 	const messages: Message[] = [];
+	const held: Message[] = [];
+	let toolRunning = false;
+	// swarm_plan's partial results, as Pi draws them in its tool row while the call runs.
+	const updates: ToolResult[] = [];
+	const runTool = async (name: string, params: unknown) => {
+		toolRunning = true;
+		try {
+			return await tools.get(name)!.execute("1", params, undefined, (r) => updates.push(r), ctx);
+		} finally {
+			toolRunning = false;
+			messages.push(...held.splice(0));
+		}
+	};
 	const userMessages: string[] = [];
 	const entries: string[] = [];
 	// The coordinator's session entries, as Pi's sessionManager returns them.
@@ -144,7 +173,8 @@ function fakePi() {
 			renderFns.set(type, fn);
 		},
 		registerEntryRenderer: (type: string) => renderers.add(type),
-		sendMessage: (m: Message) => messages.push(m),
+		// Like Pi 1.8's sendCustomMessage: a message sent while a tool call runs is held until it ends.
+		sendMessage: (m: Message) => (toolRunning ? held : messages).push(m),
 		sendUserMessage: (t: string) => userMessages.push(t),
 		appendEntry: (type: string) => entries.push(type),
 	};
@@ -220,8 +250,12 @@ function fakePi() {
 		answer: (f: (c: string[]) => string | undefined) => {
 			selectAnswer = f as typeof selectAnswer;
 		},
-		swarmPlan: (goal?: string) => tools.get("swarm_plan")!.execute("1", planArgs(goal), undefined, undefined, ctx),
-		tool: (name: string, params: unknown) => tools.get(name)!.execute("1", params, undefined, undefined, ctx),
+		updates,
+		planArgs,
+		/** The plan card's text in swarm_plan's latest partial result. */
+		card: () => updates.at(-1)?.content[0]?.text ?? "",
+		swarmPlan: (goal?: string) => runTool("swarm_plan", planArgs(goal)),
+		tool: runTool,
 	};
 }
 
@@ -246,9 +280,8 @@ describe("extension wiring", () => {
 	it("swarm_plan shows the plan, and Start launches the swarm, tray and coordinator tools", async () => {
 		const f = fakePi();
 		const r = await f.swarmPlan();
-		expect(f.messages[0]?.customType).toBe("swarm-plan");
-		expect(f.messages[0]?.content).toContain("Build gguf-peek");
-		expect(f.messages[0]?.content).toContain("Qwen/Qwen3.8-27B:wafer");
+		expect(f.card()).toContain("Build gguf-peek");
+		expect(f.card()).toContain("Qwen/Qwen3.8-27B:wafer");
 		expect(f.selects[0]?.[0]).toMatch(/^Start/);
 		expect(f.log).toContain("start gguf-peek");
 		expect(r.content[0]?.text).toMatch(/Started swarm gguf-peek/);
@@ -411,24 +444,70 @@ describe("extension wiring", () => {
 		expect(f.log.filter((l) => l === "busy true")).toEqual([]);
 	});
 
+	it("the plan card, briefs included, is on screen while the Start prompt is open", async () => {
+		const f = fakePi();
+		const tool = f.tools.get("swarm_plan")!;
+		let atPrompt = "";
+		f.answer((c) => {
+			// What the transcript holds as the user decides: the messages Pi has drawn so far, and
+			// this call's tool row with its latest partial result.
+			atPrompt = [
+				...f.messages.flatMap((m) => renderMessage(f, m)),
+				...renderTool(tool, f.planArgs(), f.updates.at(-1), true),
+			].join("\n");
+			return c[0];
+		});
+		const r = await f.swarmPlan();
+		for (const m of f.planArgs().members) {
+			expect(atPrompt).toContain(`@${m.id}`);
+			expect(atPrompt).toContain(m.brief.replace(/`/g, "").slice(0, 24));
+		}
+		// Once started, the row's final result is the card on one line, and no message repeats it.
+		expect(f.messages.filter((m) => m.customType === "swarm-plan")).toEqual([]);
+		const row = renderTool(tool, f.planArgs(), r, false).filter((l) => l.trim());
+		expect(row).toHaveLength(1);
+		expect(row[0]).toContain("swarm_plan gguf-peek");
+		expect(row[0]).toContain("ctrl+o to expand");
+	});
+
+	it("/swarm demo plan and /swarm plan <file> show the card as a message before Start", async () => {
+		const f = fakePi();
+		const cards: number[] = [];
+		f.answer((c) => {
+			cards.push(f.messages.filter((m) => m.customType === "swarm-plan").length);
+			return c.at(-1);
+		});
+		await f.commands.get("swarm")?.handler("demo plan", f.ctx);
+		writeFileSync(join(f.ctx.cwd, "plan.json"), JSON.stringify(f.planArgs()));
+		await f.commands.get("swarm")?.handler("plan plan.json", f.ctx);
+		expect(cards).toEqual([1, 2]);
+		expect(f.updates).toEqual([]);
+	});
+
 	it("a second plan opens pending and expanded; the first card stays started", async () => {
 		const f = fakePi();
 		await f.swarmPlan("First goal");
 		await f.commands.get("swarm")?.handler("stop", f.ctx);
+		const first = f.updates.at(-1)!;
+		const tool = f.tools.get("swarm_plan")!;
 		let secondCard: string[] = [];
 		f.answer((c) => {
 			// Render the new card while its confirmation is still open.
-			secondCard = renderMessage(f, f.messages.at(-1)!);
+			secondCard = renderTool(tool, f.planArgs("Second goal"), f.updates.at(-1), true);
 			return c.at(-1);
 		});
 		await f.swarmPlan("Second goal");
-		const plans = f.messages.filter((m) => m.customType === "swarm-plan");
-		expect(plans).toHaveLength(2);
 		expect(secondCard.join("\n")).toContain("Second goal");
 		expect(secondCard.join("\n")).not.toContain("ctrl+o to expand");
-		const first = renderMessage(f, plans[0]!).filter((l) => l.trim());
-		expect(first).toHaveLength(1);
-		expect(first[0]).toContain("ctrl+o to expand");
+		// The first card is the first call's final result, which records that it started.
+		const started = renderTool(
+			tool,
+			f.planArgs("First goal"),
+			{ ...first, details: { ...(first.details as object), outcome: "started" } },
+			false,
+		).filter((l) => l.trim());
+		expect(started).toHaveLength(1);
+		expect(started[0]).toContain("ctrl+o to expand");
 	});
 
 	it("Cancel starts nothing and tells the coordinator", async () => {
@@ -436,6 +515,7 @@ describe("extension wiring", () => {
 		f.answer((c) => c.at(-1));
 		const r = await f.swarmPlan();
 		expect(r.content[0]?.text).toMatch(/cancelled/);
+		expect(renderTool(f.tools.get("swarm_plan")!, f.planArgs(), r, false).at(-1)).toBe("Cancelled");
 		expect(f.log).not.toContain("start gguf-peek");
 		expect(f.widgets.get("swarm-tray")).toBeUndefined();
 		await f.commands.get("swarm")?.handler("board", f.ctx);
@@ -604,7 +684,7 @@ describe("swarm workspaces with and without git", () => {
 				plan.members.filter((m) => m.role !== "coordinator" && m.role !== "monitor").map((m) => m.workspace.kind),
 			),
 		).toEqual(new Set(["folder"]));
-		expect(f.messages[0]?.content).toContain("No git repo: members work in their own subfolders");
+		expect(f.card()).toContain("No git repo: members work in their own subfolders");
 		expect(f.selects[0]?.some((c) => /worktree|shared checkout/.test(c))).toBe(false);
 	});
 
@@ -622,8 +702,8 @@ describe("swarm workspaces with and without git", () => {
 			expect(plan.noGit).toBeUndefined();
 			expect(plan.snapshot).toBe(make ? true : undefined);
 			expect(plan.members.filter((m) => m.role === "worker").every((m) => m.workspace.kind === "worktree")).toBe(true);
-			expect(f.messages[0]?.content).not.toContain("No git repo");
-			expect(f.messages[0]?.content.includes("No commits yet: worktrees branch from a snapshot")).toBe(!!make);
+			expect(f.card()).not.toContain("No git repo");
+			expect(f.card().includes("No commits yet: worktrees branch from a snapshot")).toBe(!!make);
 			expect(f.selects[0]?.includes("Use one shared checkout instead of worktrees")).toBe(!make);
 		});
 	}

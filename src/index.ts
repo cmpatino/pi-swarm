@@ -7,7 +7,7 @@ import { basename, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { type AutocompleteItem, Box, Markdown, type TUI } from "@earendil-works/pi-tui";
+import { type AutocompleteItem, Box, type Component, Markdown, Text, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
 import { hasCommit, repoRoot } from "./controller/git.ts";
@@ -37,7 +37,7 @@ import {
 	ZERO_USAGE,
 } from "./types.ts";
 import { BoardView } from "./ui/board.ts";
-import { defaultClock, type RenderKit } from "./ui/format.ts";
+import { clip, defaultClock, type RenderKit } from "./ui/format.ts";
 import { plainKit } from "./ui/plain.ts";
 import { planLines, startChoices, toggleWorkspaces } from "./ui/plan.ts";
 import { statusText, trayLines } from "./ui/tray.ts";
@@ -68,6 +68,8 @@ interface PlanDetails {
 	plan: SwarmPlan;
 	/** Identifies this card. Plan ids repeat across runs, so started state is keyed by card. */
 	cardId: string;
+	/** Set on swarm_plan's final result: the plan was started, or the user cancelled it. */
+	outcome?: "started" | "cancelled";
 }
 
 /** What the extension needs from a running swarm. SwarmController implements it; tests fake it. */
@@ -359,16 +361,36 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			return box;
 		});
 
-		/** Show the plan card and loop on Start / edit / toggle / cancel. Returns the approved plan. */
+		/** The plan card as plain text, for the message or tool result the card is drawn from. */
+		const cardText = (plan: SwarmPlan) =>
+			planLines(plainKit, plan, policy, { expanded: true, started: false }, 200).join("\n");
+
+		/**
+		 * A command (/swarm demo plan, /swarm plan <file>) shows the card as a message. Pi appends a
+		 * message at once outside an agent turn, but holds it back until a running tool call ends, so
+		 * swarm_plan draws the card in its own tool row instead (see its renderResult).
+		 */
+		const sendCard = (plan: SwarmPlan, cardId: string) =>
+			pi.sendMessage<PlanDetails>({
+				customType: "swarm-plan",
+				content: cardText(plan),
+				display: true,
+				details: { plan, cardId },
+			});
+
+		/**
+		 * Show the plan card with `show` and loop on Start / edit / toggle / cancel. Returns the
+		 * approved plan.
+		 */
 		const confirmPlan = async (
 			initial: SwarmPlan,
 			ctx: ExtensionContext,
+			show: (plan: SwarmPlan, cardId: string) => void = sendCard,
 		): Promise<{ plan: SwarmPlan; cardId: string } | undefined> => {
 			let plan = initial;
 			for (;;) {
-				const content = planLines(plainKit, plan, policy, { expanded: true, started: false }, 200).join("\n");
 				const cardId = `${plan.id}-${randomUUID().slice(0, 8)}`;
-				pi.sendMessage<PlanDetails>({ customType: "swarm-plan", content, display: true, details: { plan, cardId } });
+				show(plan, cardId);
 				const choices = startChoices(plan);
 				const choice = await ctx.ui.select(`Start swarm ${plan.id}?`, choices, { blockedKind: "permission" });
 				if (choice === choices[0]) return { plan, cardId };
@@ -538,7 +560,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					}),
 				),
 			}),
-			async execute(_id, params, _signal, _onUpdate, ctx) {
+			async execute(_id, params, _signal, onUpdate, ctx) {
 				if (running()) throw new Error("A swarm is already running. Stop it with /swarm stop first.");
 				if (!ctx.hasUI) throw new Error("swarm_plan needs the interactive UI so the user can approve the plan");
 				if (planning) planning.called = true;
@@ -551,22 +573,54 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					),
 					ctx,
 				);
-				const approved = await confirmPlan(plan, ctx);
+				// The card goes out as a partial result, which Pi draws in this tool's row right away, while
+				// the Start prompt waits for the user.
+				let shown: PlanDetails | undefined;
+				const approved = await confirmPlan(plan, ctx, (p, cardId) => {
+					shown = { plan: p, cardId };
+					onUpdate?.({ content: text(cardText(p)), details: shown });
+				});
 				if (!approved) {
 					return {
 						content: text("The user cancelled the swarm plan. Ask what to change."),
-						details: {},
+						details: shown && { ...shown, outcome: "cancelled" },
 						terminate: true,
 					};
 				}
 				try {
-					return { content: text(await startLive(approved.plan, approved.cardId, ctx)), details: {} };
+					const started = await startLive(approved.plan, approved.cardId, ctx);
+					return { content: text(started), details: { ...approved, outcome: "started" } };
 				} catch (err) {
 					live = undefined;
 					usageTarget = undefined;
 					refresh();
 					throw new Error(`The swarm did not start: ${(err as Error).message}`);
 				}
+			},
+			// Until the plan card arrives (or after an error), the row is the tool name and the plan id.
+			renderCall: (args, theme, context) => ({
+				render: (width: number) =>
+					context.state.card
+						? []
+						: [clip(theme.fg("toolTitle", theme.bold("swarm_plan ")) + theme.fg("accent", args.id ?? ""), width)],
+				invalidate() {},
+			}),
+			// The plan card: expanded while the user decides, one line once started (ctrl+o expands it).
+			renderResult: (result, options, theme, context): Component => {
+				const d = result.details as PlanDetails | undefined;
+				context.state.card = d?.plan !== undefined;
+				if (!d?.plan) {
+					const out = result.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+					return new Text(theme.fg(context.isError ? "error" : "toolOutput", out), 0, 0);
+				}
+				const started = d.outcome === "started";
+				return {
+					render: (width: number) => [
+						...planLines(kitFor(theme), d.plan, policy, { expanded: options.expanded || !started, started }, width),
+						...(d.outcome === "cancelled" ? ["", theme.fg("muted", "Cancelled")] : []),
+					],
+					invalidate() {},
+				};
 			},
 		});
 
