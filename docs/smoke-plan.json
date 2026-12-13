@@ -15,7 +15,7 @@
 		{
 			"id": "verifier",
 			"role": "verifier",
-			"brief": "Once both @impl and @tests have posted a commit, check out the team branch, run `node --test`, and post the result and the commit you ran it on to @coordinator."
+			"brief": "Once both @impl and @tests have posted a commit, test the latest commit landed on the team branch, detached: your checkout is moved there each time you are woken, and the wake message names it (or run `git checkout --detach <team branch>`; never check out the branch itself). Run `git rev-parse --short HEAD` and `node --test`, then post the result and that SHA to @coordinator."
 		}
 	]
 }

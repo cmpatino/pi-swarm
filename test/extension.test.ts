@@ -2,6 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { CombinedAutocompleteProvider, Editor, type SlashCommand, type TUI } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
 import { createSwarmExtension, type LiveSwarm, type SwarmFactory } from "../src/index.ts";
@@ -267,6 +268,51 @@ describe("extension wiring", () => {
 		expect(f.renderers).toEqual(new Set(["swarm-plan", "swarm-open", "swarm-status"]));
 		expect([...f.tools.keys()].sort()).toEqual(["post_message", "read_board", "swarm_finish", "swarm_plan"]);
 		expect(f.active()).toEqual(["read", "bash"]);
+	});
+
+	// Pi's own editor and autocomplete, with the command as the extension registers it.
+	describe("typing /swarm <subcommand> in Pi's editor", () => {
+		const editorFor = () => {
+			const command = fakePi().commands.get("swarm") as unknown as SlashCommand;
+			const tui = { requestRender: () => {} } as unknown as TUI;
+			const id = (t: string) => t;
+			const editor = new Editor(tui, {
+				borderColor: id,
+				selectList: { selectedPrefix: id, selectedText: id, description: id, scrollInfo: id, noMatch: id },
+			});
+			editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ ...command, name: "swarm" }], tmpdir()));
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+			// One key at a time, as a person types, letting each autocomplete request settle.
+			const type = async (keys: string) => {
+				for (const k of keys) {
+					editor.handleInput(k);
+					for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+				}
+			};
+			return { editor, submitted, type };
+		};
+
+		it.each(["board", "status", "triage", "stop", "demo"])(
+			"a fully typed /swarm %s runs on the first Enter",
+			async (sub) => {
+				const { submitted, type } = editorFor();
+				await type(`/swarm ${sub}`);
+				await type("\r");
+				expect(submitted).toEqual([`/swarm ${sub}`]);
+			},
+		);
+
+		it("a partly typed subcommand still completes on Enter, and the next Enter runs it", async () => {
+			const { editor, submitted, type } = editorFor();
+			await type("/swarm boa");
+			expect(editor.isShowingAutocomplete()).toBe(true);
+			await type("\r");
+			expect(submitted).toEqual([]);
+			expect(editor.getText()).toBe("/swarm board");
+			await type("\r");
+			expect(submitted).toEqual(["/swarm board"]);
+		});
 	});
 
 	it("/swarm <goal> asks the session's model for a plan through swarm_plan", async () => {

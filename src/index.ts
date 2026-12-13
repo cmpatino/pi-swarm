@@ -72,17 +72,27 @@ interface PlanDetails {
 	outcome?: "started" | "cancelled";
 }
 
+/** How a run ended. `checkout` says whether the user's checkout changed while it ran. */
+interface Ended {
+	totals: Usage;
+	outcome: string;
+	checkout?: { root: string; changes: string[] };
+}
+
+/** A warning for the user when their checkout changed during the run, or "". */
+export const checkoutWarning = (r: Ended): string =>
+	r.checkout?.changes.length
+		? `Your checkout at ${r.checkout.root} changed during the run: ${r.checkout.changes.join("; ")}. Check it with git status before you merge.`
+		: "";
+
 /** What the extension needs from a running swarm. SwarmController implements it; tests fake it. */
 export interface LiveSwarm extends SwarmSource {
 	readonly runId: string;
 	snapshot(): SwarmSnapshot;
 	start(): Promise<void>;
-	stop(): Promise<{ totals: Usage; outcome: string }>;
+	stop(): Promise<Ended>;
 	/** Ends the run, or refuses (a timed run before its time warning, with no blocker given). */
-	finish(
-		summary: string,
-		blocker?: string,
-	): Promise<{ totals: Usage; outcome: string } | { refused: string; endTurn?: boolean }>;
+	finish(summary: string, blocker?: string): Promise<Ended | { refused: string; endTurn?: boolean }>;
 	/** Milliseconds left in a timed run; undefined without a time limit. */
 	timeLeftMs?(): number | undefined;
 	/** The coordinator's swarm_finish rule, with the time left in a timed run. */
@@ -678,9 +688,11 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				const r = await needLive().finish(params.summary, params.blocker);
 				if ("refused" in r) return { content: text(r.refused), details: {}, ...(r.endTurn ? { terminate: true } : {}) };
 				refresh();
+				const moved = checkoutWarning(r);
+				if (moved) uiCtx?.ui.notify(moved, "warning");
 				return {
 					content: text(
-						`Swarm finished (${r.outcome}). Cost $${r.totals.costUsd.toFixed(3)}. Branches are kept for the merge.`,
+						`Swarm finished (${r.outcome}). Cost $${r.totals.costUsd.toFixed(3)}. Branches are kept for the merge.${moved ? ` ${moved}` : ""}`,
 					),
 					details: {},
 				};
@@ -856,6 +868,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				`Stopped ${snap.plan.id} · $${r.totals.costUsd.toFixed(3)}. The board, branches and any dirty worktrees are kept.`,
 				"info",
 			);
+			const moved = checkoutWarning(r);
+			if (moved) ctx.ui.notify(moved, "warning");
 		};
 
 		const plan = async (goal: string, ctx: ExtensionContext) => {
@@ -935,6 +949,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				if (sub === "demo" && rest !== undefined) {
 					return SCENES.filter((s) => s.startsWith(rest)).map((s) => ({ value: `demo ${s}`, label: s }));
 				}
+				// A subcommand typed in full gets no menu: Pi's Enter applies an argument completion instead of
+				// submitting, so an open menu would make `/swarm board` take two Enters.
+				if (SUBCOMMANDS.some((c) => c.name === prefix)) return null;
 				const items = SUBCOMMANDS.filter((c) => c.name.startsWith(prefix)).map((c) => ({
 					value: c.name,
 					label: c.name,

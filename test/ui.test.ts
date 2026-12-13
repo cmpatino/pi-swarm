@@ -105,7 +105,7 @@ describe("screen text", () => {
 		const plan = { ...fixturePlan(), snapshot: true };
 		const text = plain(planLines(plainKit, plan, policy, { expanded: true, started: false }, 148));
 		expect(text).toContain(SNAPSHOT_NOTICE);
-		expect(text).toContain("git worktree per editing worker");
+		expect(text).toContain("git worktree per member, your checkout untouched");
 		expect(startChoices(plan)).toEqual([startChoices(plan)[0], "Edit a brief", "Cancel"]);
 		expect(plain(planLines(plainKit, fixturePlan(), policy, { expanded: true, started: false }, 148))).not.toContain(
 			SNAPSHOT_NOTICE,

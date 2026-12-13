@@ -1,16 +1,17 @@
 // The extension each swarm member's Pi child loads (`pi --mode rpc -e src/member.ts`).
 // It gives the member three board tools, all served by the controller over a Unix socket:
 // post_message, read_board and swarm_wait (a terminating call that parks the member).
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { lstatSync, readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { BoardClient } from "./board/socket.ts";
 import type { BoardPage } from "./board/store.ts";
+import { bashRefusal } from "./guard.ts";
+import { inside, landsAt, toolPath } from "./paths.ts";
 import type { BoardTool, SwarmPrompts, ToolText } from "./prompts.ts";
 import type { BoardEntry } from "./types.ts";
+
+export { landsAt, toolPath };
 
 export const ENV = {
 	socket: "PI_SWARM_SOCKET",
@@ -19,6 +20,14 @@ export const ENV = {
 	tools: "PI_SWARM_TOOLS",
 	/** The member's private scratch folder, the one place besides its workspace it may write. */
 	scratch: "PI_SWARM_SCRATCH",
+	/** The run's branch namespace (`swarm/<run-id>/`), for a member with a worktree of its own. */
+	refs: "PI_SWARM_REFS",
+	/** The member's own branch (unset for a read-only member, whose checkout stays detached). */
+	own: "PI_SWARM_OWN_BRANCH",
+	/** The run's team branch. */
+	team: "PI_SWARM_TEAM_BRANCH",
+	/** Every member's own branch, space-separated: only its owner may move it. */
+	branches: "PI_SWARM_BRANCHES",
 } as const;
 
 /** A tool's description, snippet and guidelines: SWARM.md's text over the built-in one. */
@@ -56,48 +65,6 @@ export const formatPage = (page: BoardPage): string =>
 
 const text = (t: string) => [{ type: "text" as const, text: t }];
 
-const inside = (dir: string, abs: string) => {
-	const rel = relative(dir, abs);
-	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-};
-
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
-
-/**
- * The absolute path Pi's write and edit tools act on (their resolveToCwd, which the package does
- * not export): Unicode spaces become plain ones, a leading @ is dropped, ~ is the home folder, and
- * file:// URLs are paths.
- */
-export function toolPath(path: string, cwd: string): string {
-	let p = path.replace(UNICODE_SPACES, " ");
-	if (p.startsWith("@")) p = p.slice(1);
-	if (p === "~") p = homedir();
-	else if (p.startsWith("~/")) p = join(homedir(), p.slice(2));
-	else if (/^file:\/\//.test(p)) p = fileURLToPath(p);
-	return resolve(cwd, p);
-}
-
-/**
- * Where a write to `abs` lands on disk: the real path of its deepest existing ancestor, with the
- * rest appended. Undefined when the path or an ancestor is a dangling symbolic link, whose target
- * the write would create wherever it points.
- */
-export function landsAt(abs: string): string | undefined {
-	const rest: string[] = [];
-	let cur = abs;
-	for (;;) {
-		try {
-			return join(realpathSync(cur), ...rest.reverse());
-		} catch {
-			if (lstatSync(cur, { throwIfNoEntry: false })) return undefined;
-			const up = dirname(cur);
-			if (up === cur) return undefined;
-			rest.push(basename(cur));
-			cur = up;
-		}
-	}
-}
-
 /**
  * Why a member's write or edit to `path` is refused, or undefined when it is allowed: members
  * change files only in their own workspace (cwd: a worktree, its own folder, or the checkout a
@@ -107,8 +74,9 @@ export function landsAt(abs: string): string | undefined {
  * names an absolute path into the user's checkout would otherwise send a worker's writes there.
  *
  * Best-effort: this stops accidental writes outside a member's folder through write and edit.
- * bash is not confined, and a path changed between this check and the write is not caught. It
- * is a guardrail against model mistakes, not a sandbox.
+ * bash has its own check (guard.ts), which reads commands rather than confining them, and a path
+ * changed between this check and the write is not caught. It is a guardrail against model
+ * mistakes, not a sandbox.
  */
 export function outsideWorkspace(path: string, cwd: string, scratch?: string): string | undefined {
 	const target = landsAt(toolPath(path, cwd));
@@ -130,9 +98,23 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	const board = new BoardClient(socket, member);
 	pi.on("session_shutdown", () => board.close());
 	pi.on("tool_call", (event) => {
+		const env = process.env;
+		if (event.toolName === "bash") {
+			const command = (event.input as { command?: unknown }).command;
+			if (typeof command !== "string") return;
+			const why = bashRefusal(command, {
+				cwd: process.cwd(),
+				scratch: env[ENV.scratch],
+				refs: env[ENV.refs] || undefined,
+				own: env[ENV.own] || undefined,
+				team: env[ENV.team] || undefined,
+				branches: env[ENV.branches]?.split(" ").filter(Boolean),
+			});
+			return why ? { block: true, reason: why } : undefined;
+		}
 		if (event.toolName !== "write" && event.toolName !== "edit") return;
 		const path = (event.input as { path?: unknown }).path;
-		const why = typeof path === "string" ? outsideWorkspace(path, process.cwd(), process.env[ENV.scratch]) : undefined;
+		const why = typeof path === "string" ? outsideWorkspace(path, process.cwd(), env[ENV.scratch]) : undefined;
 		return why ? { block: true, reason: why } : undefined;
 	});
 	const tools = readTools();

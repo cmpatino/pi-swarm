@@ -22,7 +22,8 @@ export function workspaceLabel(m: PlanMember): string {
 		case "folder":
 			return "own subfolder";
 		case "readonly":
-			return `${m.workspace.branch ?? "main"} · read-only`;
+			// Its own checkout, detached where the team branch starts: never the user's checkout.
+			return "read-only checkout";
 		default:
 			return "rules · 0 tokens";
 	}
@@ -85,8 +86,8 @@ export function planLines(
 		plan.noGit
 			? label("workspace") + t.fg("warning", NO_GIT_NOTICE) + t.fg("muted", ` · board ${plan.boardPath}`)
 			: label("workspace") +
-					(shared ? "one shared checkout for all workers" : "git worktree per editing worker") +
-					t.fg("muted", ` · verifier reads main · board ${plan.boardPath}`),
+					(shared ? "your checkout, shared by all workers" : "git worktree per member, your checkout untouched") +
+					t.fg("muted", ` · board ${plan.boardPath}`),
 	);
 	if (plan.snapshot) lines.push(" ".repeat(11) + t.fg("warning", SNAPSHOT_NOTICE));
 	if (!plan.noGit) lines.push(label("merge") + mergeLabel(policy));
