@@ -5,15 +5,17 @@ import { createHash } from "node:crypto";
 import {
 	accessSync,
 	constants,
+	cpSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
 	readFileSync,
 	readlinkSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -349,4 +351,37 @@ export function gitWrapper(runDir: string): string | undefined {
 	mkdirSync(bin, { recursive: true });
 	writeFileSync(join(bin, "git"), GIT_WRAPPER, { mode: 0o755 });
 	return bin;
+}
+
+/**
+ * Before a forced checkout of `target` in `worktree`, keep what it would destroy: files changed
+ * from HEAD are copied, and untracked or ignored files at a path `target` tracks (or needs as a
+ * folder, or under a file it tracks) are moved, into `dir` at the same relative paths. Returns
+ * the paths kept, in order.
+ */
+export async function setAside(worktree: string, target: string, dir: string): Promise<string[]> {
+	const list = async (...args: string[]) =>
+		(await run("git", args, { cwd: worktree, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\0").filter(Boolean);
+	const tracked = new Set(await list("ls-tree", "-r", "-z", "--name-only", target));
+	const folders = new Set<string>();
+	for (const p of tracked) for (let d = dirname(p); d !== "."; d = dirname(d)) folders.add(d);
+	const inTheWay = (p: string) => {
+		if (tracked.has(p) || folders.has(p)) return true;
+		for (let d = dirname(p); d !== "."; d = dirname(d)) if (tracked.has(d)) return true;
+		return false;
+	};
+	const kept: string[] = [];
+	const keep = (p: string, move: boolean) => {
+		const from = join(worktree, p);
+		const st = lstatSync(from, { throwIfNoEntry: false });
+		if (!st || st.isDirectory()) return;
+		const to = join(dir, p);
+		mkdirSync(dirname(to), { recursive: true });
+		cpSync(from, to, { verbatimSymlinks: true });
+		if (move) rmSync(from);
+		kept.push(p);
+	};
+	for (const p of await list("diff", "--name-only", "-z", "HEAD")) keep(p, false);
+	for (const p of await list("ls-files", "--others", "-z")) if (inTheWay(p)) keep(p, true);
+	return kept;
 }

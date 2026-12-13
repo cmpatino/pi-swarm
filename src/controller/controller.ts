@@ -37,6 +37,7 @@ import {
 	git,
 	gitWrapper,
 	repoRoot,
+	setAside,
 	snapshotCommit,
 	type Worktree,
 } from "./git.ts";
@@ -161,6 +162,14 @@ export interface RunResults {
 	 * when nothing moved; otherwise it says what did (by a member, the coordinator or the user).
 	 */
 	checkout?: { root: string; before: CheckoutState; after?: CheckoutState; changes: string[] };
+}
+
+/** Where a read-only member's checkout was moved on a wake, and what was kept from it first. */
+interface Followed {
+	head: string;
+	/** Paths put in `keptIn` (relative to the checkout). */
+	kept: string[];
+	keptIn: string;
 }
 
 /** Pi tools a read-only member never gets: file edits, and codemode, which can call them. */
@@ -1023,33 +1032,40 @@ export class SwarmController implements SwarmSource {
 		}
 	}
 
-	private wakeMessage(m: Member, latest?: string): string {
+	private wakeMessage(m: Member, latest?: Followed): string {
 		const unread = this.board.unreadFor(m.plan.id);
 		const which = unread.length ? `#${unread.join(", #")}` : "the board";
 		const wake = section(this.prompts, "wake", {
 			...promptVars(this.plan, m.plan, m.cwd, this.branch, this.noGit, this.root),
 			...this.finishVars(),
 		});
+		const sha = latest?.head.slice(0, 7);
 		const at = latest
-			? `Your checkout is now at ${latest.slice(0, 7)}, the latest commit of \`${this.branch}\`. Run the tests there; a sign-off must name ${latest.slice(0, 7)}.`
+			? `Your checkout is now at ${sha}, the latest commit of \`${this.branch}\`. Run the tests there; a sign-off must name ${sha}.`
 			: undefined;
-		return [`New posts for you on the swarm board: ${which}.`, at, wake].filter(Boolean).join("\n\n");
+		const kept = latest?.kept.length
+			? `Before moving it, the files you changed there and your files at paths that commit now tracks were put in ${latest.keptIn}: ${latest.kept.slice(0, 5).join(", ")}${latest.kept.length > 5 ? ` and ${latest.kept.length - 5} more` : ""}.`
+			: undefined;
+		return [`New posts for you on the swarm board: ${which}.`, at, kept, wake].filter(Boolean).join("\n\n");
 	}
 
 	/**
 	 * A read-only member's checkout follows the team branch: each time it is woken, the controller
 	 * checks out the branch's latest commit there, detached, so the verifier tests what landed with
 	 * no git of its own (a 9B model tried folders, new branches and remotes to reach it). Files it
-	 * changed in that checkout are reset; files of its own that git does not track stay. Returns the
-	 * commit, or undefined when there is none or the checkout could not be moved.
+	 * changed there, and its own files at paths the commit now tracks, are first put in its scratch
+	 * folder (see setAside); its other untracked files stay. Undefined when there is no commit or
+	 * the checkout could not be moved.
 	 */
-	private async followTeam(m: Member): Promise<string | undefined> {
+	private async followTeam(m: Member): Promise<Followed | undefined> {
 		if (m.plan.workspace.kind !== "readonly" || !m.worktree || this.noGit) return undefined;
+		const keptIn = join(this.runDir, "scratch", m.plan.id, "kept", `wake-${m.wakes}`);
 		try {
 			const head = await git(this.root, "rev-parse", "--verify", "-q", `${this.branch}^{commit}`);
-			if ((await git(m.cwd, "rev-parse", "HEAD").catch(() => "")) !== head)
-				await git(m.cwd, "checkout", "-q", "--force", "--detach", head);
-			return head;
+			if ((await git(m.cwd, "rev-parse", "HEAD").catch(() => "")) === head) return { head, kept: [], keptIn };
+			const kept = await setAside(m.cwd, head, keptIn);
+			await git(m.cwd, "checkout", "-q", "--force", "--detach", head);
+			return { head, kept, keptIn };
 		} catch {
 			return undefined;
 		}

@@ -85,6 +85,19 @@ function land(c: SwarmController, cwd: string, report = true): string {
 	return commit;
 }
 
+/** Land a commit adding `path` on `branch`, built in a private index (no checkout holds the branch). */
+function landFile(cwd: string, branch: string, path: string, content: string): string {
+	const index = join(mkdtempSync(join(tmpdir(), "swarm-index-")), "index");
+	const g = (...a: string[]) =>
+		execFileSync("git", a, { cwd, encoding: "utf8", env: { ...process.env, GIT_INDEX_FILE: index } }).trim();
+	const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd, input: content, encoding: "utf8" }).trim();
+	g("read-tree", branch);
+	g("update-index", "--add", "--cacheinfo", `100644,${blob},${path}`);
+	const commit = g("commit-tree", g("write-tree"), "-p", branch, "-m", `add ${path}`);
+	g("update-ref", `refs/heads/${branch}`, commit);
+	return commit;
+}
+
 function plan(): SwarmPlan {
 	return {
 		id: "t",
@@ -437,10 +450,12 @@ describe("SwarmController with real Pi children", () => {
 			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 0), 30_000, "verifier's first turn");
 			expect(wakeOf(0)).toContain(`Your checkout is now at ${base.slice(0, 7)}, the latest commit of`);
 			await until(() => mine().some((r) => r.member === "verifier" && r.step === 1), 30_000, "verifier parked");
-			// A worker lands a commit; the verifier changed a tracked file and left a file of its own.
-			const landed = land(c, cwd, false);
+			// A worker lands test_case.py; the verifier changed a tracked file and left files of its own,
+			// one of them at the path the landed commit now tracks.
+			const landed = landFile(cwd, c.branch, "test_case.py", "landed test\n");
 			writeFileSync(join(vwt, "README.md"), "verifier's edit\n");
 			writeFileSync(join(vwt, "my_case.py"), "x\n");
+			writeFileSync(join(vwt, "test_case.py"), "verifier's case\n");
 			c.board.postSync("worker-1", { text: `Landed ${landed.slice(0, 7)}, @verifier please check` });
 			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 1), 30_000, "verifier woken");
 			expect(wakeOf(1)).toContain(
@@ -450,6 +465,14 @@ describe("SwarmController with real Pi children", () => {
 			expect(() => g(vwt, "symbolic-ref", "-q", "HEAD")).toThrow();
 			expect(readFileSync(join(vwt, "README.md"), "utf8")).toBe("hi\n");
 			expect(readFileSync(join(vwt, "my_case.py"), "utf8")).toBe("x\n");
+			expect(readFileSync(join(vwt, "test_case.py"), "utf8")).toBe("landed test\n");
+			// What the forced checkout would have destroyed is in the verifier's scratch folder, and the
+			// wake message says where.
+			const kept = join(c.runDir, "scratch", "verifier", "kept", "wake-2");
+			expect(readFileSync(join(kept, "README.md"), "utf8")).toBe("verifier's edit\n");
+			expect(readFileSync(join(kept, "test_case.py"), "utf8")).toBe("verifier's case\n");
+			expect(existsSync(join(kept, "my_case.py"))).toBe(false);
+			expect(wakeOf(1)).toContain(`were put in ${kept}: README.md, test_case.py.`);
 			// Workers' wakes say nothing of it.
 			expect(
 				JSON.stringify(
