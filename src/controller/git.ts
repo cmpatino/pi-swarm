@@ -153,14 +153,34 @@ export interface CheckoutState {
 
 const hash = (data: string | Buffer) => createHash("sha1").update(data).digest("hex");
 
-/** A file's contents as a hash, without reading huge files whole: those go by size and time. */
-function fingerprint(path: string): string {
+/**
+ * A file's contents as a hash, without reading huge files whole: those go by size and time. A
+ * repository nested in the checkout (a submodule, which git status lists as one entry) goes by
+ * its own HEAD, index and uncommitted files, so a further edit inside a dirty submodule is seen.
+ */
+async function fingerprint(path: string): Promise<string> {
 	const st = lstatSync(path, { throwIfNoEntry: false });
 	if (!st) return "missing";
 	if (st.isSymbolicLink()) return `link:${hash(readlinkSync(path))}`;
-	if (st.isDirectory()) return "folder";
+	if (st.isDirectory()) return existsSync(join(path, ".git")) ? `repo:${await repoFingerprint(path)}` : "folder";
 	if (st.size > 64 * 1024 * 1024) return `size:${st.size}:${st.mtimeMs}`;
 	return hash(readFileSync(path));
+}
+
+async function repoFingerprint(dir: string): Promise<string> {
+	const g = async (...args: string[]) =>
+		(await run("git", ["--no-optional-locks", ...args], { cwd: dir, maxBuffer: 64 * 1024 * 1024 })).stdout;
+	try {
+		const head = await g("rev-parse", "--verify", "-q", "HEAD").catch(() => "");
+		const index = hash(await g("ls-files", "--stage", "-z"));
+		const status = await g("status", "--porcelain", "-z", "-uall");
+		const files: string[] = [];
+		for (const e of status.split("\0"))
+			if (e.length > 3) files.push(`${e.slice(3)} ${await fingerprint(join(dir, e.slice(3)))}`);
+		return hash([head, index, status, ...files].join("\n"));
+	} catch {
+		return "unreadable";
+	}
 }
 
 /**
@@ -183,11 +203,11 @@ export async function checkoutState(root: string, ignore?: string): Promise<Chec
 		const xy = e.slice(0, 2);
 		const path = e.slice(3);
 		lines.push(`${xy} ${path}`);
-		files[path] = fingerprint(join(root, path));
+		files[path] = await fingerprint(join(root, path));
 		// A rename or copy names its source next.
 		if (xy[0] === "R" || xy[0] === "C") {
 			const from = entries[++i];
-			if (from) files[from] = fingerprint(join(root, from));
+			if (from) files[from] = await fingerprint(join(root, from));
 		}
 	}
 	const common = resolve(root, (await g("rev-parse", "--git-common-dir")).trim());
