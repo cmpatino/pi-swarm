@@ -410,8 +410,9 @@ describe("SwarmController with real Pi children", () => {
 			hook = undefined;
 			results = await c.stop();
 		}
-		expect(results?.checkout?.changes).toEqual([]);
-		expect(c.board.entries.some((e) => e.text.includes("changed during the run"))).toBe(false);
+		// The user's checkout did not move. The hidden command's branch is in the repository the
+		// worktrees share, outside the run's namespace, so the end-of-run check names it.
+		expect(results?.checkout?.changes).toEqual(["branches, tags or the stash changed: hidden-branch (new)"]);
 	}, 120_000);
 
 	it("warns at the end of a run when the user's checkout changed", async () => {
@@ -428,12 +429,51 @@ describe("SwarmController with real Pi children", () => {
 			"HEAD moved from branch main to branch temp-main",
 			"new or changed: test_wordcount.py",
 		]);
-		expect(results.checkout?.before).toEqual({ branch: "main", head, status: "" });
+		expect(results.checkout?.before).toMatchObject({ branch: "main", head, status: "", files: {} });
 		const warning = c.board.entries.at(-1)!;
 		expect(warning.kind).toBe("system");
 		expect(warning.text).toMatch(
 			/^⚠ Your checkout at .* changed during the run: HEAD moved from branch main to branch temp-main; new or changed: test_wordcount.py\. .*git switch main/,
 		);
+	}, 90_000);
+
+	it("sees further edits to files that were already uncommitted, staging, and config and branch changes", async () => {
+		const cwd = repo();
+		const g = (...a: string[]) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
+		// The user starts the run with work in progress: an edited file, a staged one and an untracked one.
+		const tracked = g("ls-files").split("\n")[0]!;
+		writeFileSync(join(cwd, tracked), "user's edit\n");
+		writeFileSync(join(cwd, "notes.txt"), "user's notes\n");
+		writeFileSync(join(cwd, "staged.txt"), "one\n");
+		g("add", "staged.txt");
+		g("branch", "side");
+		const c = controller(cwd);
+		await c.start();
+		writeFileSync(join(cwd, tracked), "overwritten\n");
+		writeFileSync(join(cwd, "notes.txt"), "overwritten\n");
+		g("remote", "add", "main", "../elsewhere.git");
+		g("update-ref", "refs/heads/side", g("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "on side"));
+		const results = await c.stop();
+		expect(results.checkout?.changes).toEqual([
+			`changed again (it was already uncommitted): ${[tracked, "notes.txt"].sort().join(", ")}`,
+			"the repository's config (.git/config) changed: check it with git config --list --local",
+			expect.stringMatching(/^branches, tags or the stash changed: side \(\w{7} to \w{7}\)$/),
+		]);
+		// The run's own branches are not the user's: they are not reported.
+		expect(results.checkout?.changes.join(" ")).not.toContain("swarm/");
+	}, 90_000);
+
+	it("sees a staged file staged again with new contents", async () => {
+		const cwd = repo();
+		const g = (...a: string[]) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
+		writeFileSync(join(cwd, "staged.txt"), "one\n");
+		g("add", "staged.txt");
+		const c = controller(cwd);
+		await c.start();
+		writeFileSync(join(cwd, "staged.txt"), "two\n");
+		g("add", "staged.txt");
+		const results = await c.stop();
+		expect(results.checkout?.changes).toEqual(["changed again (it was already uncommitted): staged.txt"]);
 	}, 90_000);
 
 	it("a coordinator already mid-turn holds its slot before members start", async () => {

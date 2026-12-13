@@ -1,8 +1,9 @@
 // Git worktrees for editing workers: one checkout and branch per worker, beside the repo's
 // .pi/swarms/<id>/ folder. Cleanup removes only clean worktrees and always keeps branches.
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -125,20 +126,79 @@ export interface CheckoutState {
 	head: string | undefined;
 	/** `git status --porcelain` of the checkout, untracked files listed one by one. */
 	status: string;
+	/**
+	 * What each file `status` lists holds: a hash of its contents ("missing" when deleted), so a
+	 * further edit to a file that was already changed or untracked is seen too.
+	 */
+	files: Record<string, string>;
+	/** A hash of the index (`git ls-files --stage`): what is staged, including further staging. */
+	index: string;
+	/** A hash of the repository's config file, which every checkout and worktree shares. */
+	config: string;
+	/** Local branches, tags and the stash outside the run's namespace: `<ref> <sha>` lines. */
+	refs: string;
 }
 
-export async function checkoutState(root: string): Promise<CheckoutState> {
-	const branch = await git(root, "symbolic-ref", "-q", "--short", "HEAD").catch(() => undefined);
-	const head = await git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}").catch(() => undefined);
-	// No optional locks: reading the status must not race the user's own git commands.
-	const { stdout } = await run("git", ["--no-optional-locks", "status", "--porcelain", "-uall"], {
-		cwd: root,
-		maxBuffer: 16 * 1024 * 1024,
-	});
-	return { branch: branch || undefined, head, status: stdout.trimEnd() };
+const hash = (data: string | Buffer) => createHash("sha1").update(data).digest("hex");
+
+/** A file's contents as a hash, without reading huge files whole: those go by size and time. */
+function fingerprint(path: string): string {
+	const st = lstatSync(path, { throwIfNoEntry: false });
+	if (!st) return "missing";
+	if (st.isSymbolicLink()) return `link:${hash(readlinkSync(path))}`;
+	if (st.isDirectory()) return "folder";
+	if (st.size > 64 * 1024 * 1024) return `size:${st.size}:${st.mtimeMs}`;
+	return hash(readFileSync(path));
+}
+
+/**
+ * Read the user's checkout. `ignore` is a ref prefix left out of `refs` (the run's own branches,
+ * `refs/heads/swarm/<run-id>/`). It only reads: no optional locks, so it never races the user's
+ * own git commands, and no index refresh is written.
+ */
+export async function checkoutState(root: string, ignore?: string): Promise<CheckoutState> {
+	const g = async (...args: string[]) =>
+		(await run("git", ["--no-optional-locks", ...args], { cwd: root, maxBuffer: 64 * 1024 * 1024 })).stdout;
+	const branch = (await g("symbolic-ref", "-q", "--short", "HEAD").catch(() => "")).trim();
+	const head = (await g("rev-parse", "--verify", "-q", "HEAD^{commit}").catch(() => "")).trim();
+	// -z: paths exactly as they are, renames as "XY new\0old".
+	const entries = (await g("status", "--porcelain", "-z", "-uall")).split("\0");
+	const lines: string[] = [];
+	const files: Record<string, string> = {};
+	for (let i = 0; i < entries.length; i++) {
+		const e = entries[i]!;
+		if (e.length < 4) continue;
+		const xy = e.slice(0, 2);
+		const path = e.slice(3);
+		lines.push(`${xy} ${path}`);
+		files[path] = fingerprint(join(root, path));
+		// A rename or copy names its source next.
+		if (xy[0] === "R" || xy[0] === "C") {
+			const from = entries[++i];
+			if (from) files[from] = fingerprint(join(root, from));
+		}
+	}
+	const common = resolve(root, (await g("rev-parse", "--git-common-dir")).trim());
+	const configFile = join(common, "config");
+	const refs = (await g("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/stash"))
+		.split("\n")
+		.filter((l) => l && !(ignore && l.startsWith(ignore)))
+		.join("\n");
+	return {
+		branch: branch || undefined,
+		head: head || undefined,
+		status: lines.join("\n"),
+		files,
+		index: hash(await g("ls-files", "--stage", "-z")),
+		config: existsSync(configFile) ? hash(readFileSync(configFile)) : "missing",
+		refs,
+	};
 }
 
 const short = (sha: string | undefined) => (sha ? sha.slice(0, 7) : "no commit");
+
+/** A few paths: the first five, then how many more. */
+const list = (ps: string[]) => `${ps.slice(0, 5).join(", ")}${ps.length > 5 ? ` and ${ps.length - 5} more` : ""}`;
 
 /**
  * How the user's checkout changed between two states, one plain line per change, or an empty list.
@@ -150,15 +210,46 @@ export function checkoutChanges(before: CheckoutState, after: CheckoutState): st
 	if (before.branch !== after.branch) out.push(`HEAD moved from ${name(before)} to ${name(after)}`);
 	else if (before.head !== after.head)
 		out.push(`${before.branch ?? "HEAD"} moved from ${short(before.head)} to ${short(after.head)}`);
-	if (before.status !== after.status) {
-		const lines = (s: string) => new Set(s.split("\n").filter(Boolean));
-		const was = lines(before.status);
-		const now = lines(after.status);
-		const added = [...now].filter((l) => !was.has(l)).map((l) => l.slice(3));
-		const gone = [...was].filter((l) => !now.has(l)).map((l) => l.slice(3));
-		const list = (ps: string[]) => `${ps.slice(0, 5).join(", ")}${ps.length > 5 ? ` and ${ps.length - 5} more` : ""}`;
-		if (added.length) out.push(`new or changed: ${list(added)}`);
-		if (gone.length) out.push(`no longer changed or untracked: ${list(gone)}`);
+	const lines = (s: string) => new Set(s.split("\n").filter(Boolean));
+	const was = lines(before.status);
+	const now = lines(after.status);
+	const added = [...now].filter((l) => !was.has(l)).map((l) => l.slice(3));
+	const gone = [...was].filter((l) => !now.has(l)).map((l) => l.slice(3));
+	// Listed the same way before and after, but its contents changed: edited again during the run.
+	const again = [...now]
+		.filter((l) => was.has(l))
+		.map((l) => l.slice(3))
+		.filter((p) => before.files[p] !== undefined && after.files[p] !== undefined && before.files[p] !== after.files[p]);
+	if (added.length) out.push(`new or changed: ${list(added)}`);
+	if (gone.length) out.push(`no longer changed or untracked: ${list(gone)}`);
+	if (again.length) out.push(`changed again (it was already uncommitted): ${list(again)}`);
+	if (before.index !== after.index && !added.length && !gone.length && !again.length && before.head === after.head)
+		out.push("the staged changes (git diff --cached) changed");
+	if (before.config !== after.config)
+		out.push("the repository's config (.git/config) changed: check it with git config --list --local");
+	if (before.refs !== after.refs) {
+		const map = (s: string) =>
+			new Map(
+				s
+					.split("\n")
+					.filter(Boolean)
+					.map((l) => l.split(" ") as [string, string]),
+			);
+		const a = map(before.refs);
+		const b = map(after.refs);
+		// The branch checked out before or after is told above.
+		const told = [before.branch, after.branch].map((x) => x && `refs/heads/${x}`);
+		const moved = [...new Set([...a.keys(), ...b.keys()])]
+			.filter((r) => a.get(r) !== b.get(r) && !told.includes(r))
+			.map((r) => {
+				const n = r.replace(/^refs\/(heads|tags)\//, "");
+				return !a.has(r)
+					? `${n} (new)`
+					: !b.has(r)
+						? `${n} (deleted)`
+						: `${n} (${short(a.get(r))} to ${short(b.get(r))})`;
+			});
+		if (moved.length) out.push(`branches, tags or the stash changed: ${list(moved)}`);
 	}
 	return out;
 }

@@ -529,7 +529,7 @@ export class SwarmController implements SwarmSource {
 		if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
 		// The user's checkout as the run found it, to tell them at the end if anything moved it.
 		if (root) {
-			const before = await checkoutState(root).catch(() => undefined);
+			const before = await checkoutState(root, `refs/heads/swarm/${this.runId}/`).catch(() => undefined);
 			if (before) this.checkout = { root, before, changes: [] };
 		}
 		this.board.writeJson("plan.json", {
@@ -639,6 +639,10 @@ export class SwarmController implements SwarmSource {
 			PI_SWARM_REFS: `swarm/${this.runId}/`,
 			PI_SWARM_OWN_BRANCH: wt.branch,
 			PI_SWARM_TEAM_BRANCH: this.branch,
+			// Every member's own branch: only its owner may check it out, reset or delete it.
+			PI_SWARM_BRANCHES: this.plan.members
+				.flatMap((x) => (x.workspace.kind === "worktree" && x.workspace.branch ? [x.workspace.branch] : []))
+				.join(" "),
 		};
 	}
 
@@ -1483,7 +1487,7 @@ export class SwarmController implements SwarmSource {
 	private async checkCheckout(): Promise<string | undefined> {
 		const c = this.checkout;
 		if (!c) return undefined;
-		const after = await checkoutState(c.root).catch(() => undefined);
+		const after = await checkoutState(c.root, `refs/heads/swarm/${this.runId}/`).catch(() => undefined);
 		if (!after) return undefined;
 		c.after = after;
 		c.changes = checkoutChanges(c.before, after);

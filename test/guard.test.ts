@@ -286,7 +286,7 @@ describe("bashRefusal: folders as bash sees them", () => {
 	it("resolves $PWD where each command runs, and keeps a subshell's cd to itself", () => {
 		for (const cmd of [
 			'cd src && touch "$PWD/../fixture"',
-			"cd src && touch $PWD/../fixture && cat ${PWD}/../fixture",
+			`cd src && touch $PWD/../fixture && cat \${PWD}/../fixture`,
 			"cd src && (cd .. && npm test); mkdir ../dist",
 			"cd src && bash -c 'cd .. && ls'; mkdir ../dist",
 			"(cd src && make) && touch src/out",
