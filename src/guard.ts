@@ -4,8 +4,9 @@
 // writes are not caught. The controller also pins git to the member's worktree (GIT_DIR and
 // GIT_WORK_TREE), so a git command the guard misses still acts on the member's own checkout.
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { inside, landsAt } from "./paths.ts";
 
 export interface GuardContext {
@@ -371,6 +372,16 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 		const real = landsAt(abs);
 		return real !== undefined && roots.some((r) => inside(r, real));
 	};
+	/** Whether `dir` is in a git repository nested in the workspace or scratch folder. */
+	const nested = (dir: string) => {
+		const real = landsAt(dir);
+		if (real === undefined) return false;
+		for (const r of roots) {
+			if (!inside(r, real)) continue;
+			for (let p = real; p !== r && inside(r, p); p = dirname(p)) if (existsSync(join(p, ".git"))) return true;
+		}
+		return false;
+	};
 	const writeRefusal = (w: Word, what: string): string | undefined => {
 		const abs = pathOf(w);
 		if (abs === undefined || allowed(abs)) return undefined;
@@ -562,21 +573,27 @@ export function bashRefusal(command: string, ctx: GuardContext): string | undefi
 	const gitRefusal = (all: Word[]): string | undefined => {
 		// Global options before the subcommand.
 		let k = 0;
+		// The folder git starts in; undefined when it cannot be told.
+		let dir = at;
 		while (k < all.length && all[k]!.text.startsWith("-")) {
 			const t = all[k]!.text;
 			if (t === "-C") {
 				const abs = all[k + 1] ? pathOf(all[k + 1]!) : undefined;
 				if (abs !== undefined && !allowed(abs))
 					return `Refused: git -C ${shown(all[k + 1]!)} is outside ${where}. Git works only on your own checkout in this run: read other commits with git show <ref>:<file> or git log <ref>.`;
+				dir = abs;
 				k += 2;
 			} else if (t === "-c") k += 2;
 			else if (/^--(git-dir|work-tree)(=|$)/.test(t)) return pinRefusal();
-			else if (t === "--namespace" || t === "--exec-path" || t === "--config-env") k += t.includes("=") ? 1 : 2;
+			else if (t === "--namespace" || t === "--config-env") k += t.includes("=") ? 1 : 2;
 			else k++;
 		}
 		const sub = all[k]?.text;
 		const args = all.slice(k + 1);
 		if (!sub || ctx.refs === undefined) return undefined;
+		// In a repository nested in the workspace (a submodule, a test's own repository), git works on
+		// that repository, not the run's: its branches and config are not the ones these rules keep.
+		if (dir !== undefined && nested(dir)) return undefined;
 		const ops = operands(args).map((w) => w.text);
 		const has = (...flags: string[]) =>
 			args.some((a) => flags.includes(a.text) || flags.some((f) => f.endsWith("=") && a.text.startsWith(f)));

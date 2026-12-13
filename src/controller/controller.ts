@@ -2,8 +2,8 @@
 // owns the board, wakes members on @mentions, and keeps turns within the policy's limits.
 // The coordinator is the user's own Pi session; its mentions are handed to the extension.
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 import { type BoardHandler, BoardServer } from "../board/socket.ts";
 import { LocalBoard } from "../board/store.ts";
 import { formatEntry } from "../member.ts";
@@ -33,7 +33,9 @@ import {
 	checkoutChanges,
 	checkoutState,
 	cleanupWorktrees,
+	findGit,
 	git,
+	gitWrapper,
 	repoRoot,
 	snapshotCommit,
 	type Worktree,
@@ -193,7 +195,7 @@ export function workspaceText(m: PlanMember, cwd: string, noGit = false, root = 
 		case "worktree":
 			return `your own git worktree at ${cwd}, on branch ${m.workspace.branch}. Stay on that branch. ${stay}`;
 		case "readonly":
-			return `your own checkout at ${cwd}, detached at the commit ${team} starts from, without file-editing tools. To test a commit, run git checkout --detach <sha> there. Never edit project files. ${stay}`;
+			return `your own checkout at ${cwd}, detached, without file-editing tools. Each time you are woken it is moved to the latest commit of ${team}, so you test what landed there. Never edit project files. ${stay}`;
 		case "session":
 			return `this Pi session, in the user's own checkout at ${cwd}. Leave it as it is: members work in worktrees of their own.`;
 		default:
@@ -323,6 +325,8 @@ export class SwarmController implements SwarmSource {
 	private earlyFinish: RunResults["earlyFinish"];
 	private output: RunResults["output"];
 	private checkout: RunResults["checkout"];
+	/** The folder of the members' git wrapper (see gitWrapper), in a git repository. */
+	private gitBin: string | undefined;
 	/** The run's one shutdown, shared by every caller (swarm_finish, /swarm stop, the time limit). */
 	private ended: Promise<RunResults> | undefined;
 	/** A swarm_finish is being checked or has been accepted: a second call is refused. */
@@ -527,8 +531,9 @@ export class SwarmController implements SwarmSource {
 		// Keep run files (board, sessions, worktrees) out of the user's git status.
 		const ignore = join(this.opts.cwd, ".pi", "swarms", ".gitignore");
 		if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
-		// The user's checkout as the run found it, to tell them at the end if anything moved it.
 		if (root) {
+			this.gitBin = gitWrapper(this.runDir);
+			// The user's checkout as the run found it, to tell them at the end if anything moved it.
 			const before = await checkoutState(root, `refs/heads/swarm/${this.runId}/`).catch(() => undefined);
 			if (before) this.checkout = { root, before, changes: [] };
 		}
@@ -630,10 +635,25 @@ export class SwarmController implements SwarmSource {
 	 * worktree, so a git command run from anywhere (after a cd, or by a script) acts on the member's
 	 * checkout and never on the user's. The member's guardrail gets the run's branch names.
 	 */
-	private gitPin(m: Member): NodeJS.ProcessEnv {
+	private gitPin(m: Member, scratch: string): NodeJS.ProcessEnv {
 		const wt = m.worktree;
 		if (!wt?.gitDir) return {};
+		const path = this.opts.env?.PATH ?? process.env.PATH;
+		const real = findGit(path);
+		// Inside a repository nested in the worktree or scratch folder (a submodule, a test's own
+		// repository), the wrapper lifts the pin so git finds that repository.
+		const wrapper =
+			real && this.gitBin
+				? {
+						PATH: [this.gitBin, path].filter(Boolean).join(delimiter),
+						PI_SWARM_GIT: real,
+						PI_SWARM_GIT_DIR: wt.gitDir,
+						PI_SWARM_WORKTREE: realpathSync(wt.path),
+						PI_SWARM_SCRATCH_DIR: realpathSync(scratch),
+					}
+				: {};
 		return {
+			...wrapper,
 			GIT_DIR: wt.gitDir,
 			GIT_WORK_TREE: wt.path,
 			PI_SWARM_REFS: `swarm/${this.runId}/`,
@@ -692,7 +712,7 @@ export class SwarmController implements SwarmSource {
 				TMPDIR: scratch,
 				TMP: scratch,
 				TEMP: scratch,
-				...this.gitPin(m),
+				...this.gitPin(m, scratch),
 			},
 			onEvent: (e) => {
 				if (m.generation === gen) this.onEvent(m, e);
@@ -1003,14 +1023,36 @@ export class SwarmController implements SwarmSource {
 		}
 	}
 
-	private wakeMessage(m: Member): string {
+	private wakeMessage(m: Member, latest?: string): string {
 		const unread = this.board.unreadFor(m.plan.id);
 		const which = unread.length ? `#${unread.join(", #")}` : "the board";
 		const wake = section(this.prompts, "wake", {
 			...promptVars(this.plan, m.plan, m.cwd, this.branch, this.noGit, this.root),
 			...this.finishVars(),
 		});
-		return [`New posts for you on the swarm board: ${which}.`, wake].filter(Boolean).join("\n\n");
+		const at = latest
+			? `Your checkout is now at ${latest.slice(0, 7)}, the latest commit of \`${this.branch}\`. Run the tests there; a sign-off must name ${latest.slice(0, 7)}.`
+			: undefined;
+		return [`New posts for you on the swarm board: ${which}.`, at, wake].filter(Boolean).join("\n\n");
+	}
+
+	/**
+	 * A read-only member's checkout follows the team branch: each time it is woken, the controller
+	 * checks out the branch's latest commit there, detached, so the verifier tests what landed with
+	 * no git of its own (a 9B model tried folders, new branches and remotes to reach it). Files it
+	 * changed in that checkout are reset; files of its own that git does not track stay. Returns the
+	 * commit, or undefined when there is none or the checkout could not be moved.
+	 */
+	private async followTeam(m: Member): Promise<string | undefined> {
+		if (m.plan.workspace.kind !== "readonly" || !m.worktree || this.noGit) return undefined;
+		try {
+			const head = await git(this.root, "rev-parse", "--verify", "-q", `${this.branch}^{commit}`);
+			if ((await git(m.cwd, "rev-parse", "HEAD").catch(() => "")) !== head)
+				await git(m.cwd, "checkout", "-q", "--force", "--detach", head);
+			return head;
+		} catch {
+			return undefined;
+		}
 	}
 
 	private async startTurn(m: Member): Promise<void> {
@@ -1024,7 +1066,8 @@ export class SwarmController implements SwarmSource {
 		m.lastError = undefined;
 		this.emit();
 		try {
-			const r = await m.child!.prompt(this.wakeMessage(m), false);
+			const latest = await this.followTeam(m);
+			const r = await m.child!.prompt(this.wakeMessage(m, latest), false);
 			if (r.disposition === "handled") m.turnActive = false;
 		} catch (err) {
 			m.turnActive = false;

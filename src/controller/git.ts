@@ -2,8 +2,18 @@
 // .pi/swarms/<id>/ folder. Cleanup removes only clean worktrees and always keeps branches.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+	accessSync,
+	constants,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	readlinkSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -252,4 +262,91 @@ export function checkoutChanges(before: CheckoutState, after: CheckoutState): st
 		if (moved.length) out.push(`branches, tags or the stash changed: ${list(moved)}`);
 	}
 	return out;
+}
+
+/**
+ * The `git` a pinned member finds first on its PATH. Members' git is pinned to their own worktree
+ * (GIT_DIR, GIT_WORK_TREE), so git run from any folder acts on that checkout and never on the
+ * user's. The pin would also send git run inside a repository nested in the worktree or the
+ * scratch folder (a submodule, or a repository a test makes) to the worktree, so this wrapper lifts
+ * it there, and for git init and git clone, which make a repository of their own. Elsewhere,
+ * including the user's checkout, the pin stays. A program that runs git by its full path keeps
+ * the pin too.
+ */
+const GIT_WRAPPER = `#!/bin/sh
+# pi-swarm: git for a swarm member (see gitWrapper in src/controller/git.ts).
+if [ -n "\${PI_SWARM_GIT_DIR:-}" ] && [ "\${GIT_DIR:-}" = "$PI_SWARM_GIT_DIR" ]; then
+	dir=$(pwd -P)
+	want=
+	sub=
+	for a in "$@"; do
+		if [ "$want" = C ]; then
+			dir=$(cd "$dir" 2>/dev/null && cd "$a" 2>/dev/null && pwd -P) || dir=
+			want=
+			continue
+		elif [ -n "$want" ]; then
+			want=
+			continue
+		fi
+		case $a in
+		-C) want=C ;;
+		-c | --namespace | --config-env | --git-dir | --work-tree | --super-prefix) want=skip ;;
+		-*) ;;
+		*)
+			sub=$a
+			break
+			;;
+		esac
+	done
+	lift=
+	case $sub in
+	init | clone) lift=1 ;;
+	esac
+	if [ -z "$lift" ] && [ -n "$dir" ]; then
+		for top in "\${PI_SWARM_WORKTREE:-}" "\${PI_SWARM_SCRATCH_DIR:-}"; do
+			[ -n "$top" ] || continue
+			case "$dir/" in
+			"$top"/?*) ;;
+			*) continue ;;
+			esac
+			p=$dir
+			while [ "$p" != "$top" ] && [ "$p" != / ]; do
+				if [ -e "$p/.git" ]; then
+					lift=1
+					break
+				fi
+				p=$(dirname "$p")
+			done
+			[ -n "$lift" ] && break
+		done
+	fi
+	[ -n "$lift" ] && unset GIT_DIR GIT_WORK_TREE
+fi
+exec "$PI_SWARM_GIT" "$@"
+`;
+
+/** The git executable on `path` (a PATH value), as an absolute path, or undefined. */
+export function findGit(path: string | undefined): string | undefined {
+	if (process.platform === "win32") return undefined;
+	for (const dir of (path ?? "").split(delimiter)) {
+		if (!isAbsolute(dir)) continue;
+		const file = join(dir, "git");
+		try {
+			accessSync(file, constants.X_OK);
+			if (statSync(file).isFile()) return file;
+		} catch {}
+	}
+	return undefined;
+}
+
+/**
+ * Write the members' git wrapper into `<runDir>/bin` and return that folder, to put first on a
+ * pinned member's PATH. Undefined (members keep the plain pin) on Windows, which has no sh.
+ */
+export function gitWrapper(runDir: string): string | undefined {
+	if (process.platform === "win32") return undefined;
+	const bin = join(runDir, "bin");
+	mkdirSync(bin, { recursive: true });
+	writeFileSync(join(bin, "git"), GIT_WRAPPER, { mode: 0o755 });
+	return bin;
 }

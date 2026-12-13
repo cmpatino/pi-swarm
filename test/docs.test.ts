@@ -142,6 +142,12 @@ describe("llama.cpp docs", () => {
 		expect(turns.length).toBeGreaterThan(0);
 		for (const t of turns) expect(t).toBe(thinking.length);
 
+		// The verifier's checkout stays detached: the guard refuses putting it on a branch.
+		const verifier = raw.members.find((m) => m.role === "verifier")!;
+		expect(verifier.brief).not.toMatch(/check out the team branch,/);
+		expect(verifier.brief).toMatch(/git checkout --detach/);
+		expect(verifier.brief).toMatch(/git rev-parse/);
+
 		const ids = new Set(thinking.map((m) => m.id));
 		for (const m of raw.members) {
 			for (const [, who] of m.brief.matchAll(/@([a-z0-9-]+)/g)) expect(ids, `${m.id} mentions @${who}`).toContain(who);

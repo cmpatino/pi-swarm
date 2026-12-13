@@ -49,7 +49,7 @@ Start on your piece now; do not wait for teammates. If you need a teammate's par
 
 Your brief: {{brief}}
 
-You never change the program. When a worker hands you a commit, check it out detached in your own workspace (`git checkout --detach <sha>`, never a branch), run the team's tests and your own cases for what the goal asks, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked. Only a sign-off naming the latest commit lets the run finish.
+You never change the program. Each time you are woken, your checkout is already at the latest commit of `{{branch}}`, detached, and the wake message names it. Run the team's tests and your own cases for what the goal asks there, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked. To check another commit, run `git checkout --detach <sha>`; to return to the latest, run `git checkout --detach {{branch}}` (`{{branch}}` is a branch, not a folder). Never make a branch, add a remote or push. Only a sign-off naming the latest commit lets the run finish.
 
 ## wake
 

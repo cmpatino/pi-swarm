@@ -415,6 +415,55 @@ describe("SwarmController with real Pi children", () => {
 		expect(results?.checkout?.changes).toEqual(["branches, tags or the stash changed: hidden-branch (new)"]);
 	}, 120_000);
 
+	// A real Qwen3.5-9B run: the verifier tried the team branch as a folder, new branches and a
+	// remote to reach the landed work, never signed off on it, and swarm_finish was refused.
+	it("moves the verifier's detached checkout to the team branch's latest commit each time it is woken", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const vwt = join(c.runDir, "worktrees", "verifier");
+		const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+		const wakeOf = (turn: number) =>
+			JSON.stringify(mine().find((r) => r.member === "verifier" && r.turn === turn && r.step === 0)?.messages);
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			const base = g(cwd, "rev-parse", c.branch);
+			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 0), 30_000, "verifier's first turn");
+			expect(wakeOf(0)).toContain(`Your checkout is now at ${base.slice(0, 7)}, the latest commit of`);
+			await until(() => mine().some((r) => r.member === "verifier" && r.step === 1), 30_000, "verifier parked");
+			// A worker lands a commit; the verifier changed a tracked file and left a file of its own.
+			const landed = land(c, cwd, false);
+			writeFileSync(join(vwt, "README.md"), "verifier's edit\n");
+			writeFileSync(join(vwt, "my_case.py"), "x\n");
+			c.board.postSync("worker-1", { text: `Landed ${landed.slice(0, 7)}, @verifier please check` });
+			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 1), 30_000, "verifier woken");
+			expect(wakeOf(1)).toContain(
+				`Your checkout is now at ${landed.slice(0, 7)}, the latest commit of \`${c.branch}\`. Run the tests there; a sign-off must name ${landed.slice(0, 7)}.`,
+			);
+			expect(g(vwt, "rev-parse", "HEAD")).toBe(landed);
+			expect(() => g(vwt, "symbolic-ref", "-q", "HEAD")).toThrow();
+			expect(readFileSync(join(vwt, "README.md"), "utf8")).toBe("hi\n");
+			expect(readFileSync(join(vwt, "my_case.py"), "utf8")).toBe("x\n");
+			// Workers' wakes say nothing of it.
+			expect(
+				JSON.stringify(
+					mine()
+						.filter((r) => r.member === "worker-1" && r.step === 0)
+						.map((r) => r.messages),
+				),
+			).not.toContain("Your checkout is now at");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
 	it("warns at the end of a run when the user's checkout changed", async () => {
 		const cwd = repo();
 		const c = controller(cwd);

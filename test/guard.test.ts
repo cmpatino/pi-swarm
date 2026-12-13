@@ -1,6 +1,6 @@
 // The bash guardrail, on commands Qwen3.5-9B members ran in two real runs of the README's
 // word-count example (paths adapted), and on what each rule must still allow.
-import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -314,5 +314,24 @@ describe("bashRefusal: the verifier's way to the team's latest commit", () => {
 			),
 		);
 		expect(refused(`cd ${root}`)).not.toMatch(/is a branch, not a folder/);
+	});
+});
+
+describe("bashRefusal: repositories nested in the workspace", () => {
+	it("leaves git in a submodule or a test's own repository to that repository", () => {
+		mkdirSync(join(ws, "vendor", "lib"), { recursive: true });
+		writeFileSync(join(ws, "vendor", "lib", ".git"), "gitdir: ../../.git/modules/lib\n");
+		mkdirSync(join(scratch, "fixture", ".git"), { recursive: true });
+		for (const cmd of [
+			"cd vendor/lib && git checkout main && git branch -f main HEAD",
+			"git -C vendor/lib checkout -b topic",
+			"cd vendor/lib && git remote -v && git config core.x y",
+			`cd ${scratch}/fixture && git checkout -b feature && git config user.name t`,
+		]) {
+			expect(refused(cmd), cmd).toBeUndefined();
+		}
+		// The workspace itself keeps every rule.
+		expect(refused("cd vendor && git checkout main")).toMatch(/Stay on your branch/);
+		expect(refused("git -C vendor checkout main")).toMatch(/Stay on your branch/);
 	});
 });
