@@ -38,7 +38,8 @@ The [quickstart](docs/quickstart-llama-cpp-mac.md) shows each step and what succ
 
 - `/swarm <goal>` asks your session's model for a plan: the members and their briefs. Nothing runs until you press `Enter` to start it.
 - Each member is a Pi process on your session's model, and your session is the coordinator. Members post to a shared board, and an `@mention` wakes the member it names. A member waiting for a mention makes no model calls.
-- In a git repository, each member works in its own worktree and lands commits on the branch `swarm/<run-id>/main`, and your own checkout is left as it is. Anywhere else, each member works in its own subfolder, and the subfolders are copied into `swarm-output/<run-id>/` at the end. Members' file edits are kept to their own folder as a guardrail, not a sandbox: bash can write anywhere.
+- In a git repository, each member works in its own worktree and lands commits on the branch `swarm/<run-id>/main`, and your own checkout is left as it is: the verifier tests in a detached checkout of its own, and members' git is pinned to their own worktrees. Anywhere else, each member works in its own subfolder, and the subfolders are copied into `swarm-output/<run-id>/` at the end.
+- Keeping members to their own folder is a guardrail, not a sandbox. File edits, `cd` and writes outside it, and git commands that would switch a checkout, move a branch outside the run or change git's config are refused when Pi can see them in the command; a script or program run by bash is not confined. If your checkout changed during a run anyway, the board and the end-of-run message say what changed.
 - The verifier checks the work, and the coordinator ends the run with `swarm_finish` once the verifier has signed off.
 - A monitor flags members that stall. Each run's board and files stay in `.pi/swarms/<run-id>/`.
 

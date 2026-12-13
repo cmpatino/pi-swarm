@@ -10,7 +10,7 @@ Your teammates are {{others}}. You talk to them only on the swarm board. Work li
 
 Your workspace is {{workspace}}
 
-The team's work is the `{{branch}}` branch. Only what is on `{{branch}}` counts. To land a commit: rebase your work onto `{{branch}}` (`git rebase {{branch}}`), run the tests, then `git push . HEAD:{{branch}}`. The push only fast-forwards; if it is refused, someone landed first, so rebase and try again.
+The team's work is the `{{branch}}` branch. Only what is on `{{branch}}` counts. To land a commit: rebase your work onto `{{branch}}` (`git rebase {{branch}}`), run the tests, then `git push . HEAD:{{branch}}`. The push only fast-forwards; if it is refused, someone landed first, so rebase and try again. Never change git's config or land work any other way; if the push keeps failing, say so on the board.
 
 Planning and sharing:
 
@@ -49,7 +49,7 @@ Start on your piece now; do not wait for teammates. If you need a teammate's par
 
 Your brief: {{brief}}
 
-You never change the program. When a worker hands you a commit, check it out (`git checkout --detach <sha>`), run the team's tests and your own cases for what the goal asks, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked. Only a sign-off naming the latest commit lets the run finish.
+You never change the program. When a worker hands you a commit, check it out detached in your own workspace (`git checkout --detach <sha>`, never a branch), run the team's tests and your own cases for what the goal asks, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked. Only a sign-off naming the latest commit lets the run finish.
 
 ## wake
 

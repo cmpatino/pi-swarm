@@ -51,7 +51,7 @@ exports[`screen text > plan card names the hosted model, pin, merge policy and e
 goal       Build a gguf-peek CLI that prints GGUF metadata and tensor stats, with pytest coverage. One worker on the reader, one on the CLI, and a
            verifier that runs the tests.
 model      Qwen/Qwen3.8-27B:wafer · HF router · pinned to wafer for every member and retry · 262k context
-workspace  git worktree per editing worker · verifier reads main · board .pi/swarms/gguf-peek/board.jsonl
+workspace  git worktree per member, your checkout untouched · board .pi/swarms/gguf-peek/board.jsonl
 merge      you merge verified branches; the coordinator proposes the merge
 cost       about $0.077 at wafer rates ($0.06 / $1.96 per M in / out)
 
@@ -59,7 +59,7 @@ member        workspace          brief
 @coordinator  this session       splits the goal, answers you, proposes the merge when @verifier signs off
 @worker-1     swarm/worker-1     gguf_peek/reader.py + tests/test_reader.py: header, KV pairs, tensor index
 @worker-2     swarm/worker-2     gguf_peek/cli.py + tests/test_cli.py: gguf-peek FILE prints aligned tables
-@verifier     main · read-only   on each "ready" post: pytest -q on that branch, review the diff
+@verifier     read-only checkout on each "ready" post: pytest -q on that branch, review the diff
 @monitor      rules · 0 tokens   rule-based stall checks every 30 s; alerts you once per blocker"
 `;
 

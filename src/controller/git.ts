@@ -53,6 +53,8 @@ export interface Worktree {
 	path: string;
 	/** A detached scratch checkout for a read-only member. Kept like any worktree when dirty. */
 	scratch?: boolean;
+	/** The worktree's own git directory (<repo>/.git/worktrees/<name>), which members' git is pinned to. */
+	gitDir?: string;
 }
 
 /** Add a worktree on a new branch from the run's base commit. Branch names are unique per run. */
@@ -65,10 +67,14 @@ export async function addWorktree(
 ): Promise<Worktree> {
 	const path = join(runDir, "worktrees", member);
 	await git(root, "worktree", "add", "-b", branch, path, base);
-	return { member, branch, path };
+	return { member, branch, path, gitDir: await git(path, "rev-parse", "--absolute-git-dir") };
 }
 
-/** A detached checkout of the base commit for a read-only member, so its commands never touch the user's checkout. */
+/**
+ * A detached checkout of the base commit (where the team branch starts) for a read-only member, so
+ * its commands never touch the user's checkout. It stays detached: a branch checked out there would
+ * refuse the workers' pushes.
+ */
 export async function addScratchWorktree(
 	root: string,
 	runDir: string,
@@ -77,7 +83,7 @@ export async function addScratchWorktree(
 ): Promise<Worktree> {
 	const path = join(runDir, "worktrees", member);
 	await git(root, "worktree", "add", "--detach", path, base);
-	return { member, branch: "", path, scratch: true };
+	return { member, branch: "", path, scratch: true, gitDir: await git(path, "rev-parse", "--absolute-git-dir") };
 }
 
 export async function isDirty(path: string): Promise<boolean> {
@@ -107,6 +113,52 @@ export async function cleanupWorktrees(root: string, trees: Worktree[]): Promise
 		} catch (err) {
 			out.kept.push({ worktree: wt, reason: err instanceof Error ? err.message.split("\n")[0]! : String(err) });
 		}
+	}
+	return out;
+}
+
+/** The user's checkout as a run found it: what HEAD names, where it points, and what is uncommitted. */
+export interface CheckoutState {
+	/** The branch checked out (refs/heads/<name>), or undefined when HEAD is detached. */
+	branch: string | undefined;
+	/** The commit HEAD points at; undefined in a repository with no commits. */
+	head: string | undefined;
+	/** `git status --porcelain` of the checkout, untracked files listed one by one. */
+	status: string;
+}
+
+export async function checkoutState(root: string): Promise<CheckoutState> {
+	const branch = await git(root, "symbolic-ref", "-q", "--short", "HEAD").catch(() => undefined);
+	const head = await git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}").catch(() => undefined);
+	// No optional locks: reading the status must not race the user's own git commands.
+	const { stdout } = await run("git", ["--no-optional-locks", "status", "--porcelain", "-uall"], {
+		cwd: root,
+		maxBuffer: 16 * 1024 * 1024,
+	});
+	return { branch: branch || undefined, head, status: stdout.trimEnd() };
+}
+
+const short = (sha: string | undefined) => (sha ? sha.slice(0, 7) : "no commit");
+
+/**
+ * How the user's checkout changed between two states, one plain line per change, or an empty list.
+ * File changes are summarised by count and their first few paths.
+ */
+export function checkoutChanges(before: CheckoutState, after: CheckoutState): string[] {
+	const out: string[] = [];
+	const name = (s: CheckoutState) => (s.branch ? `branch ${s.branch}` : `a detached HEAD at ${short(s.head)}`);
+	if (before.branch !== after.branch) out.push(`HEAD moved from ${name(before)} to ${name(after)}`);
+	else if (before.head !== after.head)
+		out.push(`${before.branch ?? "HEAD"} moved from ${short(before.head)} to ${short(after.head)}`);
+	if (before.status !== after.status) {
+		const lines = (s: string) => new Set(s.split("\n").filter(Boolean));
+		const was = lines(before.status);
+		const now = lines(after.status);
+		const added = [...now].filter((l) => !was.has(l)).map((l) => l.slice(3));
+		const gone = [...was].filter((l) => !now.has(l)).map((l) => l.slice(3));
+		const list = (ps: string[]) => `${ps.slice(0, 5).join(", ")}${ps.length > 5 ? ` and ${ps.length - 5} more` : ""}`;
+		if (added.length) out.push(`new or changed: ${list(added)}`);
+		if (gone.length) out.push(`no longer changed or untracked: ${list(gone)}`);
 	}
 	return out;
 }

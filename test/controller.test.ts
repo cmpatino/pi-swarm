@@ -356,6 +356,86 @@ describe("SwarmController with real Pi children", () => {
 		expect(readFileSync(join(c.runDir, "worktrees", "verifier", "scratch.txt"), "utf8")).toBe("x\n");
 	}, 90_000);
 
+	// What Qwen3.5-9B members did in two recorded runs of the README example: a worker cd'd into
+	// the user's checkout and switched it to a branch of its own, wrote temporary files in /tmp, and
+	// the verifier checked out the team branch, which then refused the workers' pushes.
+	it("members cannot move the user's checkout, write outside their folders or check out the team branch", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const outside = join(tmpdir(), `swarm-escape-${process.pid}-${Date.now()}.txt`);
+		// A git command the guardrail cannot see (run by another program) still acts on the worker's own checkout.
+		const hidden = `'${process.execPath}' -e 'process.chdir(process.argv[1]); require("child_process").execFileSync("git", ["checkout", "-q", "-b", "hidden-branch"])' '${cwd}'`;
+		const worker = [
+			`cd ${cwd} && git checkout -q -b temp-main`,
+			`echo x > ${outside}`,
+			hidden,
+			`printf 'x = 1\\n' > reader.py && git add reader.py && git commit -qm reader && git push -q . HEAD:${c.branch}`,
+		];
+		hook = (r) => {
+			if (r.member === "verifier")
+				return r.turn === 0 && r.step === 0
+					? { tool: "bash", args: { command: `git checkout ${c.branch}` } }
+					: { tool: "swarm_wait" };
+			if (r.member !== "worker-1") return undefined;
+			const cmd = r.turn === 0 ? worker[r.step] : undefined;
+			return cmd ? { tool: "bash", args: { command: cmd } } : { tool: "swarm_wait" };
+		};
+		const resultOf = (member: string, step: number) =>
+			JSON.stringify(
+				mine()
+					.find((r) => r.member === member && r.turn === 0 && r.step === step + 1)
+					?.messages.at(-1),
+			);
+		let results: RunResults | undefined;
+		try {
+			await c.start();
+			await until(() => mine().some((r) => r.member === "worker-1" && r.step === worker.length), 60_000, "worker done");
+			await until(() => mine().some((r) => r.member === "verifier" && r.step === 1), 30_000, "verifier done");
+			expect(resultOf("worker-1", 0)).toMatch(/Refused: cd .* leaves your workspace/);
+			expect(resultOf("worker-1", 1)).toMatch(/Refused: writing to .* is outside/);
+			expect(existsSync(outside)).toBe(false);
+			expect(resultOf("verifier", 0)).toMatch(/Refused: git checkout .*Never check out/);
+			// The worker's landing push went through: no checkout holds the team branch.
+			expect(resultOf("worker-1", 3)).not.toMatch(/error|refused/i);
+			const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+			expect(g(cwd, "show", `${c.branch}:reader.py`)).toBe("x = 1");
+			// The hidden git command switched the worker's own checkout, not the user's.
+			expect(g(join(c.runDir, "worktrees", "worker-1"), "symbolic-ref", "--short", "HEAD")).toBe("hidden-branch");
+			expect(() => g(join(c.runDir, "worktrees", "verifier"), "symbolic-ref", "-q", "HEAD")).toThrow();
+			expect(g(cwd, "symbolic-ref", "--short", "HEAD")).toBe("main");
+			expect(g(cwd, "status", "--porcelain")).toBe("");
+		} finally {
+			hook = undefined;
+			results = await c.stop();
+		}
+		expect(results?.checkout?.changes).toEqual([]);
+		expect(c.board.entries.some((e) => e.text.includes("changed during the run"))).toBe(false);
+	}, 120_000);
+
+	it("warns at the end of a run when the user's checkout changed", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const g = (...a: string[]) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
+		const head = g("rev-parse", "HEAD");
+		await c.start();
+		// Whatever moved it (a command the guardrail could not see, the coordinator or the user), it is reported.
+		g("checkout", "-q", "-b", "temp-main");
+		writeFileSync(join(cwd, "test_wordcount.py"), "x\n");
+		const results = await c.stop();
+		expect(results.checkout?.changes).toEqual([
+			"HEAD moved from branch main to branch temp-main",
+			"new or changed: test_wordcount.py",
+		]);
+		expect(results.checkout?.before).toEqual({ branch: "main", head, status: "" });
+		const warning = c.board.entries.at(-1)!;
+		expect(warning.kind).toBe("system");
+		expect(warning.text).toMatch(
+			/^⚠ Your checkout at .* changed during the run: HEAD moved from branch main to branch temp-main; new or changed: test_wordcount.py\. .*git switch main/,
+		);
+	}, 90_000);
+
 	it("a coordinator already mid-turn holds its slot before members start", async () => {
 		const cwd = repo();
 		const c = controller(cwd, { maxActiveTurns: 1 });

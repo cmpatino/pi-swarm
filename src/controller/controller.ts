@@ -29,6 +29,9 @@ import { type Collected, collectFolder, folderState, hasFiles } from "./folders.
 import {
 	addScratchWorktree,
 	addWorktree,
+	type CheckoutState,
+	checkoutChanges,
+	checkoutState,
 	cleanupWorktrees,
 	git,
 	repoRoot,
@@ -151,6 +154,11 @@ export interface RunResults {
 	earlyFinish?: { minutesLeft?: number; unmet?: string[]; blocker: string };
 	/** Subfolder mode: where members' folders were collected, what was copied, and what was not overwritten. */
 	output?: { dir: string; copied: string[]; skipped: string[]; error?: string };
+	/**
+	 * In a git repository, the user's checkout when the run started and ended. `changes` is empty
+	 * when nothing moved; otherwise it says what did (by a member, the coordinator or the user).
+	 */
+	checkout?: { root: string; before: CheckoutState; after?: CheckoutState; changes: string[] };
 }
 
 /** Pi tools a read-only member never gets: file edits, and codemode, which can call them. */
@@ -166,8 +174,11 @@ export const runIdFor = (plan: SwarmPlan, now: number): string => {
 	return `${plan.id}-${stamp}-${randomBytes(2).toString("hex")}`;
 };
 
-/** Where a member works, for the {{workspace}} placeholder. `root` is the project folder. */
-export function workspaceText(m: PlanMember, cwd: string, noGit = false, root = cwd): string {
+/**
+ * Where a member works, for the {{workspace}} placeholder. `root` is the project folder; `branch`
+ * the team branch, where a read-only member's checkout starts.
+ */
+export function workspaceText(m: PlanMember, cwd: string, noGit = false, root = cwd, branch?: string): string {
 	if (noGit) {
 		const others = `your teammates' folders next to it (${dirname(cwd)}/<name>)`;
 		if (m.workspace.kind === "folder")
@@ -176,11 +187,18 @@ export function workspaceText(m: PlanMember, cwd: string, noGit = false, root = 
 				: `your own folder at ${cwd}. Write files only there. You may read the project folder at ${root} and ${others}. When the run ends, every member's folder is copied into ${root}/swarm-output/.`;
 		return `this session, in the project folder at ${root}. It is not a git repository: each member works in a folder of its own, under ${join(root, ".pi", "swarms")}.`;
 	}
-	return m.workspace.kind === "worktree"
-		? `your own git worktree at ${cwd}, on branch ${m.workspace.branch}.`
-		: m.workspace.kind === "readonly"
-			? `a scratch checkout at ${cwd}, detached at the run's starting commit, without file-editing tools. To test a commit, run git checkout --detach <sha> there. Never edit project files.`
-			: `the shared checkout at ${cwd}. Other workers edit it too, so keep to the files you claimed.`;
+	const team = branch ? `\`${branch}\`` : "the team branch";
+	const stay = `Run every command there and never cd out of it: the user's own checkout is not part of the run, and git works only on yours. Put temporary files in $TMPDIR, not /tmp. Never check out ${team} or a teammate's branch, because a branch checked out anywhere refuses everyone's pushes; to see another commit, use git show <sha>:<file> or git checkout --detach <sha>.`;
+	switch (m.workspace.kind) {
+		case "worktree":
+			return `your own git worktree at ${cwd}, on branch ${m.workspace.branch}. Stay on that branch. ${stay}`;
+		case "readonly":
+			return `your own checkout at ${cwd}, detached at the commit ${team} starts from, without file-editing tools. To test a commit, run git checkout --detach <sha> there. Never edit project files. ${stay}`;
+		case "session":
+			return `this Pi session, in the user's own checkout at ${cwd}. Leave it as it is: members work in worktrees of their own.`;
+		default:
+			return `the shared checkout at ${cwd}. Other workers edit it too, so keep to the files you claimed.`;
+	}
 }
 
 /** Values for SWARM.md placeholders, for one member of a plan. */
@@ -202,7 +220,7 @@ export function promptVars(
 		others: others.map((x) => `@${x.id} (${x.role})`).join(", "),
 		goal: plan.goal,
 		brief: m.brief,
-		workspace: workspaceText(m, cwd, noGit, root),
+		workspace: workspaceText(m, cwd, noGit, root, branch),
 		branch,
 		own_branch: m.workspace.branch ?? branch,
 		example: others[0]?.id ?? m.id,
@@ -304,6 +322,7 @@ export class SwarmController implements SwarmSource {
 	private deadline: number | undefined;
 	private earlyFinish: RunResults["earlyFinish"];
 	private output: RunResults["output"];
+	private checkout: RunResults["checkout"];
 	/** The run's one shutdown, shared by every caller (swarm_finish, /swarm stop, the time limit). */
 	private ended: Promise<RunResults> | undefined;
 	/** A swarm_finish is being checked or has been accepted: a second call is refused. */
@@ -508,6 +527,11 @@ export class SwarmController implements SwarmSource {
 		// Keep run files (board, sessions, worktrees) out of the user's git status.
 		const ignore = join(this.opts.cwd, ".pi", "swarms", ".gitignore");
 		if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
+		// The user's checkout as the run found it, to tell them at the end if anything moved it.
+		if (root) {
+			const before = await checkoutState(root).catch(() => undefined);
+			if (before) this.checkout = { root, before, changes: [] };
+		}
 		this.board.writeJson("plan.json", {
 			runId: this.runId,
 			...plan,
@@ -530,9 +554,15 @@ export class SwarmController implements SwarmSource {
 				} else if (pm.workspace.kind === "folder") {
 					cwd = this.folderOf(pm.id);
 					mkdirSync(cwd, { recursive: true });
-				} else if (pm.workspace.kind === "readonly" && this.commit) {
-					worktree = await addScratchWorktree(this.root, this.runDir, pm.id, this.commit);
-					cwd = worktree.path;
+				} else if (pm.workspace.kind === "readonly") {
+					// A checkout of its own, never the user's; with nothing to check out, a folder of its own.
+					if (this.commit) {
+						worktree = await addScratchWorktree(this.root, this.runDir, pm.id, this.commit);
+						cwd = worktree.path;
+					} else {
+						cwd = this.folderOf(pm.id);
+						mkdirSync(cwd, { recursive: true });
+					}
 				}
 				const m: Member = {
 					plan: pm,
@@ -595,6 +625,23 @@ export class SwarmController implements SwarmSource {
 		this.emit();
 	}
 
+	/**
+	 * A member with a worktree of its own has git pinned to it: GIT_DIR and GIT_WORK_TREE name its
+	 * worktree, so a git command run from anywhere (after a cd, or by a script) acts on the member's
+	 * checkout and never on the user's. The member's guardrail gets the run's branch names.
+	 */
+	private gitPin(m: Member): NodeJS.ProcessEnv {
+		const wt = m.worktree;
+		if (!wt?.gitDir) return {};
+		return {
+			GIT_DIR: wt.gitDir,
+			GIT_WORK_TREE: wt.path,
+			PI_SWARM_REFS: `swarm/${this.runId}/`,
+			PI_SWARM_OWN_BRANCH: wt.branch,
+			PI_SWARM_TEAM_BRANCH: this.branch,
+		};
+	}
+
 	private async spawnChild(m: Member, socket: string): Promise<void> {
 		const plan = this.plan;
 		const pi = typeof this.opts.pi === "function" ? this.opts.pi(m.plan) : this.opts.pi;
@@ -639,6 +686,9 @@ export class SwarmController implements SwarmSource {
 				// A private temp folder: the member may write there and nowhere else outside its workspace.
 				PI_SWARM_SCRATCH: scratch,
 				TMPDIR: scratch,
+				TMP: scratch,
+				TEMP: scratch,
+				...this.gitPin(m),
 			},
 			onEvent: (e) => {
 				if (m.generation === gen) this.onEvent(m, e);
@@ -1394,6 +1444,7 @@ export class SwarmController implements SwarmSource {
 		const trees = ms.flatMap((m) => (m.worktree ? [m.worktree] : []));
 		const cleaned = trees.length ? await cleanupWorktrees(this.root, trees) : { removed: [], kept: [] };
 		if (this.commit) this.branchHead = await git(this.root, "rev-parse", this.branch).catch(() => undefined);
+		const moved = await this.checkCheckout();
 		// Every end of a run collects: the folders hold the run's work, whoever ended it.
 		// A failed copy must not keep the run from ending: it is reported instead.
 		if (this.noGit) {
@@ -1414,12 +1465,31 @@ export class SwarmController implements SwarmSource {
 			kind: "system",
 			text: `${outcome === "done" ? "done" : "stopped"} · $${this.spent().toFixed(3)} · ${trail}`,
 		});
+		if (moved) this.board.postSync("system", { kind: "system", text: moved });
 		const results = this.writeResults(outcome, summary, cleaned);
 		// Ended with the coordinator idle: its usage is final now. Mid-turn (swarm_finish, or a stop
 		// while it works), that turn still counts until it settles.
 		if (!this.coordinatorBusy) this.coordinatorFinal = this.coordinator();
 		this.emit();
 		return results;
+	}
+
+	/**
+	 * Compare the user's checkout with how the run found it. Returns a warning for the board when
+	 * it changed, or undefined. Members' git is pinned to their own worktrees, so a change here comes
+	 * from a command the guardrail could not see, from the coordinator (the user's own session) or
+	 * from the user.
+	 */
+	private async checkCheckout(): Promise<string | undefined> {
+		const c = this.checkout;
+		if (!c) return undefined;
+		const after = await checkoutState(c.root).catch(() => undefined);
+		if (!after) return undefined;
+		c.after = after;
+		c.changes = checkoutChanges(c.before, after);
+		if (!c.changes.length) return undefined;
+		const back = c.before.branch ? `git switch ${c.before.branch}` : `git switch --detach ${c.before.head ?? "HEAD"}`;
+		return `⚠ Your checkout at ${c.root} changed during the run: ${c.changes.join("; ")}. Check it with git status before you merge (${back} returns HEAD to where it was).`;
 	}
 
 	private writeMembers(): void {
@@ -1490,6 +1560,7 @@ export class SwarmController implements SwarmSource {
 			stalls: this.stalls,
 			...(this.output ? { output: this.output } : {}),
 			...(this.earlyFinish ? { earlyFinish: this.earlyFinish } : {}),
+			...(this.checkout ? { checkout: this.checkout } : {}),
 			worktrees: {
 				removed: cleaned.removed.map((w) => w.path),
 				kept: cleaned.kept.map((k) => ({ path: k.worktree.path, reason: k.reason })),
