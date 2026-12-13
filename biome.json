@@ -1,14 +1,7 @@
 {
 	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
 	"files": {
-		"includes": [
-			"**",
-			"!node_modules",
-			"!docs/PLAN.md",
-			"!docs/PLAN-v1-with-llama.md",
-			"!docs/ARCHITECTURE.md",
-			"!**/*.html"
-		]
+		"includes": ["**", "!node_modules", "!**/*.html"]
 	},
 	"formatter": { "indentStyle": "tab", "lineWidth": 120 },
 	"linter": {

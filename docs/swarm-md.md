@@ -1,4 +1,4 @@
-# SWARM.md
+# SWARM.md and settings
 
 SWARM.md is the prompt layer of a swarm. Its sections make up each member's prompt, the messages that wake a member or the coordinator, the run's keep-going, time-warning and final messages, and the descriptions of the board tools. The extension ships a default, [src/prompts/SWARM.md](../src/prompts/SWARM.md), adapted from the team's [aops-math prompt](https://github.com/huggingface/legion/blob/61db7a0e3ff286648971bf15ba2963336cb37978/experiments/aops-math/team.md) for coding work.
 
@@ -6,7 +6,7 @@ SWARM.md is the prompt layer of a swarm. Its sections make up each member's prom
 
 A project overrides the default the way it adds an AGENTS.md:
 
-1. `$PI_SWARM_MD`: one or more files separated by `:`, laid over each other in order (a benchmark harness can use it for A/B runs);
+1. `$PI_SWARM_MD`: one or more files separated by `:`, laid over each other in order;
 2. otherwise `.pi/SWARM.md` at the repository root;
 3. otherwise `SWARM.md` at the repository root.
 
@@ -48,13 +48,15 @@ Placeholders, written `{{name}}`:
 | `finish`                             | The coordinator's rule for `swarm_finish` (see below)                                          |
 | `finish_now`                         | What the coordinator does on a sign-off: finish now, or in a timed run not yet (see below)     |
 
-## Board rules
+## Settings
 
-The board's limits live in the policy (`.pi/swarm.json`) next to the run's timing, so the same SWARM.md can be tried under different rules:
+Put settings in `.pi/swarm.json` in your project, or in `~/.pi/agent/swarm.json` for every project; the project's file wins. For example:
 
 ```json
 {
-	"board": { "maxLen": 4000, "minPostGapS": 5, "maxPosts": 40, "wake": ["mention", "thread", "channel"] },
+	"maxActiveTurns": 4,
+	"budgetUsd": 2,
+	"board": { "maxLen": 4000, "minPostGapS": 5, "maxPosts": 40, "wake": ["mention"] },
 	"timeLimitMinutes": 60,
 	"warnMinutes": 10,
 	"finalMinutes": 3,
@@ -62,12 +64,17 @@ The board's limits live in the policy (`.pi/swarm.json`) next to the run's timin
 }
 ```
 
-With `timeLimitMinutes`, the work is not done while time remains. The coordinator's prompt states the minutes left (`{{finish}}`), and so do the board posts that wake it, with `wake: coordinator`; before the last `warnMinutes`, its `{{finish_now}}` says not to finish on a sign-off yet. `swarm_finish` is refused until the last `warnMinutes`: the refusal carries the `keep-going` section, and the same refusal twice in one coordinator turn ends the turn. The coordinator can finish earlier only by naming a blocker that stops all useful work (`swarm_finish`'s `blocker`); the blocker goes on the board and into `results.json` (`earlyFinish`). Without a time limit, `{{finish}}` is the old rule: finish once the verifier has signed off.
+| Setting                                           | Default           | Does                                                                                                             |
+| ------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `maxActiveTurns`                                  | 2                 | Member turns in flight at once, the coordinator's included; other wakes queue                                    |
+| `budgetUsd`                                       | none              | No new turn starts once the spend so far, plus a reserve for each turn in flight, would reach it                 |
+| `merge`                                           | `user`            | `user`: the coordinator proposes the merge and you run it. `coordinator`: it merges after you approve            |
+| `userPosts`                                       | `via-coordinator` | `via-coordinator`: you talk to the coordinator, which relays. `direct`: the board also lets you post             |
+| `stallTriage`                                     | `shortcut`        | On a stall, show an alert and `alt+t` (`shortcut`), or open triage (`auto-open`)                                 |
+| `board`                                           | `wake: mention`   | Post limits that `post_message` enforces, and who a post wakes (below)                                           |
+| `timeLimitMinutes`, `warnMinutes`, `finalMinutes` | none, 10, 3       | A timed run warns everyone `warnMinutes` before the end, then sends a final round and stops after `finalMinutes` |
+| `keepGoing`                                       | false             | Sends the coordinator back to work when every member is parked and time is left                                  |
 
-In any run, `swarm_finish` is also refused while the work is not done: while a member's turn is in progress, while no member commit is on the team branch, or until the verifier has signed off with a `result` post to @coordinator naming the branch's latest commit (its SHA). In subfolder mode it is refused while a worker's folder is empty or it has not handed off (a `result`, or a post to the verifier), or until the verifier has signed off with a `result` post to @coordinator after the last handoff; an edit to the workers' folders after the sign-off undoes it. The refusal lists what is missing. The same refusal twice in one coordinator turn ends the turn, and the coordinator is woken when every member has ended its turn. A `blocker` overrides these checks too, and `earlyFinish.unmet` records what was missing. Only one `swarm_finish` is accepted. It gives members' turns in progress up to 10 seconds to end before it stops them.
+`swarm_finish` is refused until the work is done: no member's turn is in progress, the workers have landed work (commits on the team branch, or files in their folders and a handoff outside git), and the verifier has signed off on the latest of it with a `result` post to @coordinator (in git, naming the branch's latest commit). The refusal lists what is missing. In a timed run it is also refused before the last `warnMinutes`, and the coordinator's prompt and wake messages (`{{finish}}`, `{{finish_now}}`) state the minutes left. The coordinator can finish early only by naming a blocker (`swarm_finish`'s `blocker`), which goes on the board.
 
 `post_message` refuses a post over `maxLen`, a second post within `minPostGapS` seconds, or a post past `maxPosts`. It returns a tool error that says what to do, for example `Post not sent: wait 3s; the board allows one post every 5s per member.` `wake` sets who a post wakes: `mention` (the default) wakes the members it @mentions, `thread` also wakes everyone in the thread of the post it replies to (`ref`), and `channel` wakes every member.
-
-## Measuring it
-
-Loubna's aops-math runs found that tool presentation alone moved the score from 71 to 78: one runtime's board-tool descriptions left many agents silent. So `results.json` counts each member's posts and `read_board` calls and lists the members that never posted (`silent`). To A/B prompts or tool presentation, point `$PI_SWARM_MD` at a variant, or at a variant plus a file with only `tool:` sections, and compare those counts and the task's score.

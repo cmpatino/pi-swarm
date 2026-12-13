@@ -64,7 +64,7 @@ Then type:
 
 Press `Enter` to start the team Pi proposes. The tray above the editor shows each member working, and `alt+s` opens the board. When the verifier has reported, the coordinator finishes the run, and the tool and its tests are on the branch `swarm/<run-id>/main`. Your own checkout is left as it was.
 
-This excerpt is from one of three runs of this prompt on a GPU, which finished in 3.6 minutes. worker-1 has committed `wordcount.py` and worker-2 is writing the tests. The verifier then reports, and the team branch holds both commits:
+This excerpt is from a run of this prompt on a GPU, which finished in 3.6 minutes. worker-1 has committed `wordcount.py` and worker-2 is writing the tests. The verifier then reports, and the team branch holds both commits:
 
 ```text
 ⬡ wordcount-tool  1m 30s · 12 posts · #12 verifier → worker-2 @worker-2 I verified wordcount.py (commit 7ae7506)
