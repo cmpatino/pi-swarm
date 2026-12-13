@@ -98,6 +98,15 @@ function landFile(cwd: string, branch: string, path: string, content: string): s
 	return commit;
 }
 
+/**
+ * Whether the controller has parked `id` and its turn has settled. A post that lands before then
+ * (while its swarm_wait is still on the way) is handed over in the same turn, not as a new wake.
+ */
+function parked(c: SwarmController, id: string): boolean {
+	const m = c.snapshot().members.find((x) => x.id === id);
+	return m?.state === "waiting" && m.activity.startsWith("parked") && m.wakes > 0;
+}
+
 function plan(): SwarmPlan {
 	return {
 		id: "t",
@@ -449,7 +458,7 @@ describe("SwarmController with real Pi children", () => {
 			const base = g(cwd, "rev-parse", c.branch);
 			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 0), 30_000, "verifier's first turn");
 			expect(wakeOf(0)).toContain(`Your checkout is now at ${base.slice(0, 7)}, the latest commit of`);
-			await until(() => mine().some((r) => r.member === "verifier" && r.step === 1), 30_000, "verifier parked");
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
 			// A worker lands test_case.py; the verifier changed a tracked file and left files of its own,
 			// one of them at the path the landed commit now tracks.
 			const landed = landFile(cwd, c.branch, "test_case.py", "landed test\n");
@@ -507,7 +516,7 @@ describe("SwarmController with real Pi children", () => {
 		};
 		try {
 			await c.start();
-			await until(() => mine().some((r) => r.member === "verifier" && r.step === 1), 30_000, "verifier parked");
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
 			const base = g(vwt, "rev-parse", "HEAD");
 			const landed = landFile(cwd, c.branch, "test_case.py", "landed test\n");
 			// Something holds the verifier's index: git cannot check out there.
