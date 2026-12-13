@@ -13,17 +13,14 @@ A swarm can run on a model served by `llama-server` instead of a hosted provider
 | `compat.thinkingFormat` | `qwen-chat-template` | Qwen's chat template reads `enable_thinking` from `chat_template_kwargs`               |
 | `compat.maxTokensField` | `max_tokens`         | what `llama-server` reads                                                              |
 | `contextWindow`         | 65536                | one slot's share of `-c` over `-np`: `-c 262144 -np 4`                                 |
-| `cost`                  | 0                    | tokens are free; runs are priced by GPU time instead (`--usd-per-hour`)                |
 
 Any llama.cpp model that supports tool calls works the same way: serve it with `--jinja` and an `--alias`, and add an entry with that id to the provider's `models`.
 
-Pi's built-in `llama.cpp` provider (`/login llama.cpp`, the `llama serve` router on port 9931, `/llama` to load models) also works for interactive use. A fixed `llama-server` with the custom provider instead pins the model, quantization, context and slots for every run, which suits benchmarks.
+Pi's built-in `llama.cpp` provider (`/login llama.cpp`) works too. The custom provider here pins the model, context and slots to the server command below.
 
 ## Local: llama.cpp on a 32 GB Mac
 
-The [quickstart](quickstart-llama-cpp-mac.md) gets a first swarm running in four steps. This section explains the choices behind it, installs the tools from a clean Mac, and has troubleshooting and teardown.
-
-This setup is for watching a small team coordinate on the board, not for the best possible code. It runs a coordinator, two workers and a verifier within the memory of a 32 GB Apple-silicon Mac.
+The [quickstart](quickstart-llama-cpp-mac.md) gets a first swarm running in four steps. This section explains the choices behind it, installs the tools from a clean Mac, and has troubleshooting and teardown. The setup runs a coordinator, two workers and a verifier within the memory of a 32 GB Apple-silicon Mac.
 
 ### Model choice
 
@@ -129,7 +126,7 @@ alt+t            stall triage, when the tray shows ⚠
 
 ### What to expect
 
-In 3 GPU trials of the quickstart's word-count prompt on Qwen3.5-9B, every team wrote `wordcount.py` and its tests on the team branch, and the tests passed. Two runs finished on their own, in 3.6 and 10.5 minutes. In the third, the verifier reported but the coordinator never called `swarm_finish`. A silent member, a tool call printed as plain text, or a member that never calls `swarm_wait` means the model is not following the tools; the monitor's alert and `/swarm triage` show which member. Keep goals small, and use the board (`alt+s`) to see where a run went wrong.
+A 9B model is enough to watch a small team coordinate, not to get the best possible code. On a GPU, the quickstart's word-count team usually lands working, tested code in a few minutes; now and then the coordinator does not finish on its own (see [Troubleshooting](#troubleshooting)). A silent member, a tool call printed as plain text, or a member that never calls `swarm_wait` means the model is not following the tools; the monitor's alert and `/swarm triage` show which member. Keep goals small, and use the board (`alt+s`) to see where a run went wrong.
 
 ### Troubleshooting
 
