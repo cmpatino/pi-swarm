@@ -293,6 +293,9 @@ describe("bashRefusal: folders as bash sees them", () => {
 			"cd src && echo $(cd .. && pwd) > ../where.txt",
 			"if cd src; then touch ../ok; fi",
 			"{ cd src; touch ../ok; }",
+			// `&` ends a background command; the next one runs in this shell, so its cd counts.
+			"npm run build & cd src; touch ../build.log",
+			"npm test | tee test.log & cd src; touch ../ok",
 		]) {
 			expect(refused(cmd), cmd).toBeUndefined();
 		}
@@ -302,6 +305,8 @@ describe("bashRefusal: folders as bash sees them", () => {
 		expect(refused('cd src && touch "$PWD/../../x"')).toMatch(/touch \$PWD\/\.\.\/\.\.\/x is outside/);
 		expect(refused("(cd src); mkdir ../dist")).toMatch(/mkdir \.\.\/dist is outside/);
 		expect(refused("cd src | cat; mkdir ../dist")).toMatch(/mkdir \.\.\/dist is outside/);
+		// A background cd runs in a subshell of its own.
+		expect(refused("cd src & mkdir ../dist")).toMatch(/mkdir \.\.\/dist is outside/);
 	});
 });
 

@@ -76,15 +76,18 @@ export function parseBash(
 	/** The command now ending is the right side of a pipe: it runs in a subshell. */
 	let piped = false;
 	const sub = () => [...stack, ++ids.next];
-	/** End the current command; true when it had words. `bg`: a pipe or `&` follows it. */
-	const flush = (bg = false): boolean => {
+	/**
+	 * End the current command; true when it had words. `then`: what follows it. A pipe runs both
+	 * sides in subshells; `&` runs the command before it in one, and the next in this shell.
+	 */
+	const flush = (then?: "pipe" | "background"): boolean => {
 		const had = cur.words.length > 0 || cur.writes.length > 0;
 		if (had) {
-			cur.shell = piped || bg ? sub() : [...stack];
+			cur.shell = piped || then ? sub() : [...stack];
 			out.push(cur);
 		}
 		cur = { words: [], writes: [], shell: [] };
-		piped = bg;
+		piped = then === "pipe";
 		// A redirection with no word before an operator: `<(cmd)` and `>(cmd)` are process substitutions.
 		pendingWrite = false;
 		pendingSkip = false;
@@ -168,7 +171,7 @@ export function parseBash(
 			continue;
 		}
 		if (two === "|&") {
-			flush(true);
+			flush("pipe");
 			i += 2;
 			continue;
 		}
@@ -185,7 +188,7 @@ export function parseBash(
 			continue;
 		}
 		if (c === "|" || c === "&") {
-			flush(true);
+			flush(c === "|" ? "pipe" : "background");
 			i++;
 			continue;
 		}
