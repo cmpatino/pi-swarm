@@ -1,13 +1,15 @@
-// The hosted-model line that replaces the mocks' local slot columns.
+// The model line under the tray: model, route, turn limit, tokens and spend.
 import type { SwarmPolicy } from "../policy.ts";
 import { fullModelId, type HostedModel, promptTokens, type SwarmSnapshot, totals } from "../types.ts";
 import { clip, type Th, tokens, usd } from "./format.ts";
 
+/** The route, and for the HF router whether it is pinned to one provider. */
 export function routeLabel(m: HostedModel): string {
-	return m.pin ? `${m.route} · pinned to ${m.pin}` : `${m.route} · unpinned`;
+	if (m.pin) return `${m.route} · pinned to ${m.pin}`;
+	return m.provider === "huggingface" ? `${m.route} · unpinned` : m.route;
 }
 
-/** e.g. `Qwen/Qwen3.8-27B:wafer · HF router · pinned to wafer · ≤2 turns at once · ↑151k ↓11k · $0.031 of $2.00` */
+/** e.g. `qwen3.5-9b · llamacpp · ≤2 turns at once · ↑151k ↓11k · $0` */
 export function modelLine(t: Th, snap: SwarmSnapshot, policy: SwarmPolicy, width: number): string {
 	const m = snap.plan.model;
 	const u = totals(snap.members);

@@ -78,7 +78,7 @@ export interface ControllerOptions {
 	onAlert?: (report: StallReport, entry: BoardEntry) => void;
 	/** The board or members changed. */
 	onNotice?: (text: string) => void;
-	/** Every RPC event from a member's Pi, for measurement (a benchmark harness can count tool calls). */
+	/** Every RPC event from a member's Pi, for measuring a run (counting tool calls, say). */
 	onMemberEvent?: (member: MemberId, e: RpcEvent) => void;
 	/** The SWARM.md prompt layer. Default: the bundled one with the project's SWARM.md over it. */
 	prompts?: SwarmPrompts;

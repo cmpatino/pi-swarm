@@ -1,18 +1,19 @@
-// Canned swarm state for the M0 UI shell: the gguf-peek story from the mocks, on hosted
-// Qwen3.8-27B pinned to one HF Inference Provider. Numbers are illustrative, not measured.
+// Canned swarm state for `/swarm demo`: a gguf-peek run on Qwen3.5-9B served by llama.cpp, as in
+// the README quickstart. Numbers are illustrative, not measured.
+import { estimateCost } from "../plan.ts";
 import type { BoardEntry, HostedModel, MemberView, StallReport, SwarmPlan, SwarmSnapshot, Usage } from "../types.ts";
 
 export type Scene = "plan" | "running" | "board" | "stall";
 export const SCENES: readonly Scene[] = ["plan", "running", "board", "stall"];
 
-export const QWEN_WAFER: HostedModel = {
-	provider: "huggingface",
-	model: "Qwen/Qwen3.8-27B",
-	pin: "wafer",
-	route: "HF router",
-	contextWindow: 262_144,
-	maxOutputTokens: 32_768,
-	price: { input: 0.06, output: 1.96 },
+// What hostedModelFrom makes of the quickstart's `--provider llamacpp --model qwen3.5-9b`.
+export const QWEN_LOCAL: HostedModel = {
+	provider: "llamacpp",
+	model: "qwen3.5-9b",
+	route: "llamacpp",
+	contextWindow: 65_536,
+	maxOutputTokens: 16_384,
+	price: { input: 0, output: 0 },
 };
 
 // Local wall-clock times so the fixture reads 14:02 in any timezone.
@@ -27,7 +28,7 @@ const usage = (model: HostedModel, input: number, output: number): Usage => ({
 	costUsd: (input * model.price.input + output * model.price.output) / 1e6,
 });
 
-export function fixturePlan(goal?: string, model: HostedModel = QWEN_WAFER): SwarmPlan {
+export function fixturePlan(goal?: string, model: HostedModel = QWEN_LOCAL): SwarmPlan {
 	return {
 		id: "gguf-peek",
 		goal:
@@ -35,7 +36,7 @@ export function fixturePlan(goal?: string, model: HostedModel = QWEN_WAFER): Swa
 			"Build a gguf-peek CLI that prints GGUF metadata and tensor stats, with pytest coverage. One worker on the reader, one on the CLI, and a verifier that runs the tests.",
 		model,
 		boardPath: ".pi/swarms/gguf-peek/board.jsonl",
-		estimatedCostUsd: 0.071,
+		estimatedCostUsd: estimateCost(model, 4),
 		members: [
 			{
 				id: "coordinator",
@@ -102,7 +103,7 @@ const POSTS: BoardEntry[] = [
 		from: "system",
 		to: [],
 		kind: "system",
-		text: "started 3 members on Qwen/Qwen3.8-27B:wafer · worktrees swarm/worker-1, swarm/worker-2 · monitor rules on",
+		text: "started 3 members on qwen3.5-9b · worktrees swarm/worker-1, swarm/worker-2 · monitor rules on",
 	},
 	{
 		seq: 5,
@@ -283,7 +284,7 @@ function member(
 	};
 }
 
-export function fixtureSnapshot(scene: Scene, goal?: string, model: HostedModel = QWEN_WAFER): SwarmSnapshot {
+export function fixtureSnapshot(scene: Scene, goal?: string, model: HostedModel = QWEN_LOCAL): SwarmSnapshot {
 	const plan = fixturePlan(goal, model);
 	const m = (p: Parameters<typeof member>[1]) => member(model, p);
 	if (scene === "plan") {
@@ -415,7 +416,7 @@ export function fixtureSnapshot(scene: Scene, goal?: string, model: HostedModel 
 		detectedAt: at(14, 22),
 		silentForMs: 6 * 60_000 + 10_000,
 		summary:
-			"@worker-2 re-ran `pytest -k cli` 12× in 6 min with the same failure and hasn't posted since #18. Its context grew from 41k to 148k tokens over those runs. It hasn't called `read_board` since #17, so it hasn't seen @worker-1's answer (#19) or either @monitor nudge (#20, #21).",
+			"@worker-2 re-ran `pytest -k cli` 12× in 6 min with the same failure and hasn't posted since #18. Its context grew from 19k to 58k tokens over those runs. It hasn't called `read_board` since #17, so it hasn't seen @worker-1's answer (#19) or either @monitor nudge (#20, #21).",
 		rules: ["no post > 5m", "same tool call ≥ 3×", "nudge unread > 1m"],
 		waitingOn: {
 			coordinator: "@verifier · final review",
@@ -440,7 +441,7 @@ export function fixtureSnapshot(scene: Scene, goal?: string, model: HostedModel 
 			{
 				key: "c",
 				label: "Compact its context",
-				description: "summarise @worker-2's history 148k → ~10k, keep the brief and #19–#21",
+				description: "summarise @worker-2's history 58k → ~10k, keep the brief and #19–#21",
 			},
 			{
 				key: "k",
@@ -492,7 +493,7 @@ export function fixtureSnapshot(scene: Scene, goal?: string, model: HostedModel 
 				lastPost: 18,
 				lastPostAt: at(14, 16),
 				tokens: [912_000, 14_900],
-				contextTokens: 148_300,
+				contextTokens: 58_300,
 				wakes: 3,
 				toolErrors: 12,
 				flagged: true,

@@ -24,7 +24,7 @@ The [quickstart](quickstart-llama-cpp-mac.md) gets a first swarm running in four
 
 ### Model choice
 
-[Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) at `Q8_0` (9.53 GB) is small enough to leave room for four members' context on a 32 GB Mac, and strong at tool use: its card reports BFCL-V4 66.1 and TAU2-Bench 79.1. Its chat template asks for Qwen3-Coder XML tool calls, which llama.cpp parses with `--jinja`.
+[Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) at `Q8_0` (9.53 GB) is small enough to leave room for four members' context on a 32 GB Mac, and good at tool calls for its size. Its chat template asks for Qwen3-Coder XML tool calls, which llama.cpp parses with `--jinja`.
 
 ### Serve the model
 

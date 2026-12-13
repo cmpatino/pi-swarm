@@ -18,7 +18,7 @@ export interface PlanInput {
 
 const THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
-/** Split an HF router id like `Qwen/Qwen3.8-27B:wafer` into model and provider pin. */
+/** The session's model as the swarm sees it. An HF router id like `org/model:provider` splits into model and pin. */
 export function hostedModelFrom(m: SessionModel): HostedModel {
 	const i = m.id.lastIndexOf(":");
 	const suffix = i > 0 ? m.id.slice(i + 1) : "";

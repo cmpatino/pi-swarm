@@ -1,9 +1,11 @@
-// Screenshot rig: real Pi in a pseudo-terminal, the extension loaded from this repo, a stub router
-// standing in for router.huggingface.co, and every screen rendered to PNG. Makes no network calls.
+// Screenshot rig: real Pi in a pseudo-terminal, the extension loaded from this repo, a stub server
+// standing in for the quickstart's llama-server, and every screen rendered to PNG. Makes no network
+// calls and needs no model.
 // Usage: node scripts/capture/capture.mjs <out-dir> [scene ...]
-// Scenes: plan running board stall triage running-narrow board-narrow (default: all)
-// Needs Pi on PATH (or PI_BIN), and node-pty, @xterm/headless and playwright-core resolvable from
-// the working directory (npm i --no-save node-pty @xterm/headless playwright-core).
+// Scenes: plan card running board stall triage running-narrow board-narrow (default: all)
+// Runs the repo's pinned Pi from node_modules (or PI_BIN, else pi on PATH). Needs node-pty,
+// @xterm/headless and playwright-core resolvable from the working directory
+// (npm i --no-save node-pty @xterm/headless playwright-core).
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -19,6 +21,32 @@ mkdirSync(out, { recursive: true });
 const PORT = 18931;
 const GOAL =
 	"Build a gguf-peek CLI that prints GGUF metadata and tensor stats, with pytest coverage. One worker on the reader, one on the CLI, and a verifier that runs the tests.";
+const PI_BIN = process.env.PI_BIN ?? [join(repo, "node_modules", ".bin", "pi")].find((p) => existsSync(p)) ?? "pi";
+// The stub's reply to the planning turn: the swarm_plan call a model would make for GOAL. Only the
+// coordinator's requests carry the swarm_plan tool, so members never take it.
+const PLAN_STEP = {
+	when: '"name":"swarm_plan"',
+	tool: {
+		name: "swarm_plan",
+		arguments: {
+			id: "gguf-peek",
+			goal: GOAL,
+			members: [
+				{
+					id: "worker-1",
+					role: "worker",
+					brief: "gguf_peek/reader.py + tests/test_reader.py: header, KV pairs, tensor index",
+				},
+				{
+					id: "worker-2",
+					role: "worker",
+					brief: "gguf_peek/cli.py + tests/test_cli.py: `gguf-peek FILE` prints aligned tables",
+				},
+				{ id: "verifier", role: "verifier", brief: 'on each "ready" post: pytest -q on that branch, review the diff' },
+			],
+		},
+	},
+};
 
 const work = mkdtempSync(join(tmpdir(), "pi-swarm-capture-"));
 const home = join(work, "home");
@@ -30,17 +58,19 @@ writeFileSync(
 	JSON.stringify(
 		{
 			providers: {
-				huggingface: {
+				llamacpp: {
 					baseUrl: `http://127.0.0.1:${PORT}/v1`,
+					api: "openai-completions",
+					apiKey: "none",
 					models: [
 						{
-							id: "Qwen/Qwen3.8-27B:wafer",
-							name: "Qwen/Qwen3.8-27B:wafer",
+							id: "qwen3.5-9b",
+							name: "Qwen3.5-9B Q8_0 (llama.cpp)",
 							reasoning: true,
 							input: ["text"],
-							contextWindow: 262144,
-							maxTokens: 32768,
-							cost: { input: 0.06, output: 1.96, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 65536,
+							maxTokens: 16384,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 						},
 					],
 				},
@@ -172,25 +202,21 @@ async function submit(cmd) {
 function startPi(cols, r) {
 	rows = r;
 	term = new Terminal({ cols, rows, allowProposedApi: true, scrollback: 2000 });
-	proc = pty.spawn(
-		process.env.PI_BIN ?? "pi",
-		["-e", repo, "--provider", "huggingface", "--model", "Qwen/Qwen3.8-27B:wafer", "--no-session"],
-		{
-			name: "xterm-256color",
-			cols,
-			rows,
-			cwd: project,
-			env: {
-				PATH: process.env.PATH,
-				HOME: home,
-				TERM: "xterm-256color",
-				COLORTERM: "truecolor",
-				LANG: "C.UTF-8",
-				// Not a real token: the stub router ignores it, and nothing reaches the real router.
-				HF_TOKEN: "stub-token",
-			},
+	proc = pty.spawn(PI_BIN, ["-e", repo, "--provider", "llamacpp", "--model", "qwen3.5-9b", "--no-session"], {
+		name: "xterm-256color",
+		cols,
+		rows,
+		cwd: project,
+		env: {
+			PATH: process.env.PATH,
+			HOME: home,
+			TERM: "xterm-256color",
+			COLORTERM: "truecolor",
+			LANG: "C.UTF-8",
+			// No update check, so no "Update Available" banner in the shots.
+			PI_OFFLINE: "1",
 		},
-	);
+	});
 	term.onData((d) => proc.write(d));
 	proc.onData((d) => {
 		term.write(d);
@@ -237,7 +263,7 @@ async function shot(name, title, cols, rows) {
 async function session(cols, rows, fn) {
 	startPi(cols, rows);
 	try {
-		await waitFor(/Qwen\/Qwen3\.8-27B:wafer/);
+		await waitFor(/qwen3\.5-9b/);
 		await sleep(1200);
 		await fn();
 	} finally {
@@ -249,29 +275,44 @@ const scenes = {
 	// 7a: /swarm <goal> shows the plan and the Start confirmation.
 	plan: () =>
 		session(148, 42, async () => {
+			writeFileSync(script, JSON.stringify([PLAN_STEP]));
 			await submit(`/swarm ${GOAL}`);
 			await waitFor(/Start swarm gguf-peek\?/);
 			await shot("7a-plan", "/swarm <goal> · plan and Start confirmation", 148, 42);
 		}),
+	// The expanded plan card, from the demo fixture: in a live run Pi draws the card only once the
+	// swarm_plan call has returned, after the Start confirmation.
+	card: () =>
+		session(148, 42, async () => {
+			await submit("/swarm demo plan");
+			await waitFor(/Start swarm gguf-peek\?/);
+			await shot("7a-plan-card", "/swarm demo plan · plan card and Start confirmation", 148, 42);
+		}),
 	// 7b: started; the tray runs above the editor while the coordinator keeps answering.
 	running: (cols = 148, name = "7b-running") =>
 		session(cols, 42, async () => {
+			const started = {
+				when: "Members are starting now",
+				text: "Started gguf-peek: @worker-1 on the reader, @worker-2 on the CLI, and @verifier runs the tests.",
+			};
+			writeFileSync(script, JSON.stringify([PLAN_STEP, started]));
 			await submit(`/swarm ${GOAL}`);
 			await waitFor(/Start swarm gguf-peek\?/);
 			key("Enter");
-			await waitFor(/Started gguf-peek/);
+			await waitFor(/on the CLI, and @verifier/);
 			writeFileSync(
 				script,
 				JSON.stringify([
 					{
-						text: "About **9 minutes** at this pace. @worker-1 has already stubbed the reader API (#5), so @worker-2 starts on `cli.py` as soon as a turn frees up; at most two members run a turn at once on the pinned wafer route. I'm posting your GiB request to @worker-2 as #6 so it lands before it writes the size column, and I'll tell you here when",
+						when: "How long will this take?",
+						text: "Hard to say yet: the members have only just read their briefs, and at most two of them run a turn at once. I'm posting your GiB request to @worker-2 now, so it lands before it writes the size column, and I'll tell you here when",
 						hang: true,
 						prompt: 5400,
 					},
 				]),
 			);
 			await submit("How long will this take? And can @worker-2 print sizes in GiB?");
-			await waitFor(/tell you here/);
+			await waitFor(/here when/);
 			await shot(name, `running swarm · tray above the editor · ${cols} columns`, cols, 42);
 			key("Escape");
 		}),
@@ -311,7 +352,7 @@ try {
 		await scenes[name]();
 	}
 	const calls = existsSync(routerLog) ? execFileSync("wc", ["-l", routerLog], { encoding: "utf8" }).trim() : "0";
-	console.log(`stub router requests: ${calls}`);
+	console.log(`stub server requests: ${calls}`);
 } finally {
 	await stopPi();
 	router.kill();

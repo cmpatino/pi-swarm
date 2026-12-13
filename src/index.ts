@@ -810,7 +810,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				return;
 			}
 			if (!ctx.model) {
-				ctx.ui.notify("Pick a model first (for example --model Qwen/Qwen3.8-27B:wafer).", "warning");
+				ctx.ui.notify("Pick a model first (for example --provider llamacpp --model qwen3.5-9b).", "warning");
 				return;
 			}
 			const { git } = await gitState(ctx.cwd);
@@ -829,7 +829,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				return;
 			}
 			if (!ctx.model) {
-				ctx.ui.notify("Pick a model first (for example --model Qwen/Qwen3.8-27B:wafer).", "warning");
+				ctx.ui.notify("Pick a model first (for example --provider llamacpp --model qwen3.5-9b).", "warning");
 				return;
 			}
 			let input: PlanInput;
