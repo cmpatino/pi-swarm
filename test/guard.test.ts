@@ -343,29 +343,34 @@ describe("bashRefusal: repositories nested in the workspace", () => {
 });
 
 describe("bashRefusal: the no-git verifier's flow, as its prompt describes it", () => {
-	it("copies the workers' files into its own folder and runs them there; it cannot cd into theirs", () => {
+	it("copies the workers' files into its own folder at their paths and runs them there; it cannot cd into theirs", () => {
 		const project = mkdtempSync(join(tmpdir(), "swarm-nogit-"));
 		const folders = join(project, ".pi", "swarms", run, "folders");
-		for (const d of ["verifier", "worker-1", "worker-2"]) mkdirSync(join(folders, d), { recursive: true });
+		const w1 = join(folders, "worker-1");
+		const w2 = join(folders, "worker-2");
+		// A nested layout: code in src/, tests in test/, config at the top.
+		for (const d of [join(folders, "verifier"), join(w1, "src", "wordcount"), join(w2, "test")])
+			mkdirSync(d, { recursive: true });
 		const own = join(folders, "verifier");
 		const folder: GuardContext = { cwd: own, scratch, env: worker.env };
 		const role = loadPrompts(project, {}).sections["role: verifier (no git)"]!;
 		expect(role).toContain("you cannot cd into theirs");
 		expect(role).toContain(
-			"copy the files it names, code and tests, into your own folder unchanged (`cp <their folder>/<file> .`)",
+			"and any project or test config they need, into your own folder unchanged and at the same relative paths (`mkdir -p <dir> && cp <their folder>/<dir>/<file> <dir>/`, or `cp -r <their folder>/<dir> .` for a whole folder)",
 		);
 		// The prompt's flow, with real folders: every step is allowed.
 		for (const cmd of [
-			`cp ${join(folders, "worker-1", "wordcount.py")} ${join(folders, "worker-2", "test_wordcount.py")} .`,
-			"python3 -m unittest -v",
-			`printf 'a b\\nc d\\n' > "$TMPDIR/two-lines.txt" && python3 wordcount.py "$TMPDIR/two-lines.txt"`,
-			"printf 'a b\\n' > case.txt && python3 wordcount.py case.txt",
+			`mkdir -p test && cp ${join(w2, "test", "test_wordcount.py")} test/`,
+			`cp -r ${join(w1, "src")} .`,
+			`cp ${join(w1, "pyproject.toml")} ${join(w2, "pytest.ini")} .`,
+			"python3 -m unittest discover -s test -t . -v",
+			`printf 'a b\nc d\n' > "$TMPDIR/two-lines.txt" && python3 -m src.wordcount "$TMPDIR/two-lines.txt"`,
+			"mkdir -p cases && printf 'a b\n' > cases/one.txt && python3 -m src.wordcount cases/one.txt",
 		]) {
 			expect(refused(cmd, folder), cmd).toBeUndefined();
 		}
-		// What the prompt used to say ("in their folder") is refused.
-		expect(refused(`cd ${join(folders, "worker-1")} && python3 -m unittest -v`, folder)).toMatch(
-			/leaves your workspace/,
-		);
+		// What the prompt used to say ("in their folder") is refused, and so is copying into theirs.
+		expect(refused(`cd ${w1} && python3 -m unittest -v`, folder)).toMatch(/leaves your workspace/);
+		expect(refused(`cp test/test_wordcount.py ${join(w1, "test")}/`, folder)).toMatch(/is outside/);
 	});
 });
