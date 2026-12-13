@@ -115,13 +115,13 @@ export interface BoardEntry {
 
 /** The single model binding every member shares. */
 export interface HostedModel {
-	/** Pi provider id, e.g. `huggingface`. */
+	/** Pi provider id, e.g. `llamacpp`. */
 	provider: string;
-	/** Model id without the provider suffix, e.g. `Qwen/Qwen3.8-27B`. */
+	/** Model id without the provider suffix, e.g. `qwen3.5-9b`. */
 	model: string;
-	/** HF Inference Providers pin, e.g. `wafer`. Empty means unpinned. */
+	/** HF router provider pin (the `:provider` suffix of a `huggingface` model id). Empty means unpinned. */
 	pin?: string;
-	/** Human label for the route, e.g. `HF router`. */
+	/** Human label for the route: `HF router` for `huggingface`, else the provider id. */
 	route: string;
 	contextWindow: number;
 	maxOutputTokens: number;

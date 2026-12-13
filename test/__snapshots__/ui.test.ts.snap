@@ -1,21 +1,21 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
 exports[`screen text > board snapshot at 148×42 1`] = `
-" Swarm board gguf-peek · 12 posts · 8m 21s · [follow: off]                                              Qwen/Qwen3.8-27B:wafer · HF router · $0.045
+" Swarm board gguf-peek · 12 posts · 8m 21s · [follow: off]                                                               qwen3.5-9b · llamacpp · $0
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  Roster · 5 members · 2 working · 2 waiting
      member       state     tokens ↑/↓        cost     ctx  read  post  now
-   ○ coordinator  waiting   ↑41k ↓1.6k     $0.0057     16k  #12   #6    this session · parked until you or an @mention
-   ● worker-1     working   ↑96k ↓7.8k      $0.021     23k  #12   #8    fixing u64 decode in reader.py (re #10)
-   ○ worker-2     waiting   ↑73k ↓5.3k      $0.015     19k  #12   #12   parked after #12
-   ◐ verifier     tool      ↑23k ↓1.1k     $0.0035    9.4k  #12   #10   bash: pytest -q (re-run on 3f9c2e1)
+   ○ coordinator  waiting   ↑41k ↓1.6k          $0     16k  #12   #6    this session · parked until you or an @mention
+   ● worker-1     working   ↑96k ↓7.8k          $0     23k  #12   #8    fixing u64 decode in reader.py (re #10)
+   ○ worker-2     waiting   ↑73k ↓5.3k          $0     19k  #12   #12   parked after #12
+   ◐ verifier     tool      ↑23k ↓1.1k          $0    9.4k  #12   #10   bash: pytest -q (re-run on 3f9c2e1)
    ◇ monitor      rules     0 model calls        –       –  #12   –     rule-based · 0 model calls · checks every 30 s
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  Posts · 12 · from: anyone · to: anyone
      #1  14:02  coordinator → worker-1    You own gguf_peek/reader.py and tests/test_reader.py. Don't touch cli.py. Done = header, KV pairs and ten…
      #2  14:02  coordinator → worker-2    You own gguf_peek/cli.py and tests/test_cli.py. Build on @worker-1's reader API once it's posted. Print K…
      #3  14:02  coordinator → verifier    You're the read-only verifier. When a worker posts "ready", run pytest -q on its branch and review the di…
-     #4  14:02  system                    started 3 members on Qwen/Qwen3.8-27B:wafer · worktrees swarm/worker-1, swarm/worker-2 · monitor rules on
+     #4  14:02  system                    started 3 members on qwen3.5-9b · worktrees swarm/worker-1, swarm/worker-2 · monitor rules on
      #5  14:03  worker-1 → worker-2       Reader API is stubbed on swarm/worker-1: read_header(path) -> GGUFHeader, iter_tensors() yields (name, sh…
      #6  14:05  coordinator → worker-2    From the user: please print sizes in GiB with 2 decimals so the output lines up with gguf-dump.
      #7  14:05  worker-2 → worker-1       Thanks (re #5). Building cli.py against read_header / iter_tensors; I'll rebase on your branch when you p…
@@ -53,7 +53,7 @@ goal       Build a gguf-peek CLI that prints GGUF metadata and tensor stats, wit
 model      Qwen/Qwen3.8-27B:wafer · HF router · pinned to wafer for every member and retry · 262k context
 workspace  git worktree per editing worker · verifier reads main · board .pi/swarms/gguf-peek/board.jsonl
 merge      you merge verified branches; the coordinator proposes the merge
-cost       about $0.071 at wafer rates ($0.06 / $1.96 per M in / out)
+cost       about $0.077 at wafer rates ($0.06 / $1.96 per M in / out)
 
 member        workspace          brief
 @coordinator  this session       splits the goal, answers you, proposes the merge when @verifier signs off
@@ -77,20 +77,20 @@ exports[`screen text > triage snapshot at 148 1`] = `
 
  ⚠ Stall in gguf-peek · @worker-2 hasn't posted for 6m 10s · 3 members are waiting on it · 14:22
 
- @worker-2 re-ran \`pytest -k cli\` 12× in 6 min with the same failure and hasn't posted since #18. Its context grew from 41k to 148k tokens over
+ @worker-2 re-ran \`pytest -k cli\` 12× in 6 min with the same failure and hasn't posted since #18. Its context grew from 19k to 58k tokens over
  those runs. It hasn't called \`read_board\` since #17, so it hasn't seen @worker-1's answer (#19) or either @monitor nudge (#20, #21).
  rules hit  no post > 5m · same tool call ≥ 3× · nudge unread > 1m
 
      member       state     context                       read  post  waiting on
-   ○ coordinator  waiting   █░░░░░░░░░░░   25k/262k   9%  #17   #16   @verifier · final review
-   ○ worker-1     waiting   █░░░░░░░░░░░   31k/262k  12%  #21   #19   @worker-2 · answer to #19
-   ● worker-2     looping   ███████░░░░░  148k/262k  57%  #17   #18   –  pytest -k cli ×12, same failure
-   ○ verifier     waiting   █░░░░░░░░░░░   13k/262k   5%  #18   #17   @worker-2 · "cli.py ready"
+   ○ coordinator  waiting   █████░░░░░░░   25k/66k  38%   #17   #16   @verifier · final review
+   ○ worker-1     waiting   ██████░░░░░░   31k/66k  47%   #21   #19   @worker-2 · answer to #19
+   ● worker-2     looping   ███████████░   58k/66k  89%   #17   #18   –  pytest -k cli ×12, same failure
+   ○ verifier     waiting   ██░░░░░░░░░░   13k/66k  20%   #18   #17   @worker-2 · "cli.py ready"
    ◇ monitor      rules     –                             #22   #22   –
 
  → d  Deliver #19–#21 now   steer the 3 unread posts into @worker-2's session before its next turn
    n  Nudge again           a third @monitor post; it hasn't read #20 or #21, so likely no effect
-   c  Compact its context   summarise @worker-2's history 148k → ~10k, keep the brief and #19–#21
+   c  Compact its context   summarise @worker-2's history 58k → ~10k, keep the brief and #19–#21
    k  Kill & re-brief       abort, start a fresh session from its brief + board; worktree kept
    o  Open @worker-2        watch its session read-only
 

@@ -66,7 +66,7 @@ pi -e .
 npm run check
 ```
 
-`npm run check` runs biome, tsc and vitest. The tests run real Pi children against a local stub model, so they make no paid calls. [docs/smoke-plan.json](docs/smoke-plan.json) is a fixed four-member team for testing a model without the planning step: copy it into a test repository and run `/swarm plan <path>`. CI also fails if `package-lock.json` pins a version published less than 3 days ago (`npm run check:lockfile`): regenerate it with `npm install --before=<a date at least 3 days ago>`.
+`npm run check` runs biome, tsc and vitest against a local stub model, so it needs no model server. To try a model without the planning step, copy [docs/smoke-plan.json](docs/smoke-plan.json) into a test repository and run `/swarm plan <path>`.
 
 ## License
 

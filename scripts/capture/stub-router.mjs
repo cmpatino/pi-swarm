@@ -1,5 +1,5 @@
-// A local stand-in for router.huggingface.co: OpenAI chat completions with scripted SSE replies.
-// Used by the screenshot rig so Pi shows a hosted model in its footer without paid calls.
+// A local stand-in for an OpenAI-compatible server such as llama-server: chat completions with
+// scripted SSE replies. Used by the screenshot rig so Pi runs the quickstart's model id without a model.
 // Usage: node stub-router.mjs <port> <script.json> <log.jsonl>
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -29,7 +29,7 @@ http
 			res.writeHead(404, { "content-type": "application/json" });
 			return res.end("{}");
 		}
-		const step = nextStep() ?? { text: "(stub router: no scripted reply)" };
+		const step = nextStep() ?? { text: "(stub server: no scripted reply)" };
 		const model = safeModel(body) ?? "stub";
 		const id = `chatcmpl-${Math.random().toString(36).slice(2)}`;
 		const send = (delta, finish = null, extra = {}) =>

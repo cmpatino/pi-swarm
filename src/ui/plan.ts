@@ -91,7 +91,8 @@ export function planLines(
 	if (plan.snapshot) lines.push(" ".repeat(11) + t.fg("warning", SNAPSHOT_NOTICE));
 	if (!plan.noGit) lines.push(label("merge") + mergeLabel(policy));
 	const cap = policy.budgetUsd ? ` · stops at ${usd(policy.budgetUsd)}` : "";
-	if (plan.estimatedCostUsd !== undefined) {
+	// A local model has no per-token price, so there is no cost to estimate.
+	if (plan.estimatedCostUsd !== undefined && (m.price.input > 0 || m.price.output > 0)) {
 		lines.push(
 			label("cost") +
 				`about ${usd(plan.estimatedCostUsd)}` +

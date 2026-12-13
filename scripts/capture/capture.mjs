@@ -1,5 +1,6 @@
-// Screenshot rig: real Pi in a pseudo-terminal, the extension loaded from this repo, a stub router
-// standing in for router.huggingface.co, and every screen rendered to PNG. Makes no network calls.
+// Screenshot rig: real Pi in a pseudo-terminal, the extension loaded from this repo, a stub server
+// standing in for the quickstart's llama-server, and every screen rendered to PNG. Makes no network
+// calls and needs no model.
 // Usage: node scripts/capture/capture.mjs <out-dir> [scene ...]
 // Scenes: plan running board stall triage running-narrow board-narrow (default: all)
 // Needs Pi on PATH (or PI_BIN), and node-pty, @xterm/headless and playwright-core resolvable from
@@ -30,17 +31,19 @@ writeFileSync(
 	JSON.stringify(
 		{
 			providers: {
-				huggingface: {
+				llamacpp: {
 					baseUrl: `http://127.0.0.1:${PORT}/v1`,
+					api: "openai-completions",
+					apiKey: "none",
 					models: [
 						{
-							id: "Qwen/Qwen3.8-27B:wafer",
-							name: "Qwen/Qwen3.8-27B:wafer",
+							id: "qwen3.5-9b",
+							name: "Qwen3.5-9B Q8_0 (llama.cpp)",
 							reasoning: true,
 							input: ["text"],
-							contextWindow: 262144,
-							maxTokens: 32768,
-							cost: { input: 0.06, output: 1.96, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 65536,
+							maxTokens: 16384,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 						},
 					],
 				},
@@ -174,7 +177,7 @@ function startPi(cols, r) {
 	term = new Terminal({ cols, rows, allowProposedApi: true, scrollback: 2000 });
 	proc = pty.spawn(
 		process.env.PI_BIN ?? "pi",
-		["-e", repo, "--provider", "huggingface", "--model", "Qwen/Qwen3.8-27B:wafer", "--no-session"],
+		["-e", repo, "--provider", "llamacpp", "--model", "qwen3.5-9b", "--no-session"],
 		{
 			name: "xterm-256color",
 			cols,
@@ -186,8 +189,6 @@ function startPi(cols, r) {
 				TERM: "xterm-256color",
 				COLORTERM: "truecolor",
 				LANG: "C.UTF-8",
-				// Not a real token: the stub router ignores it, and nothing reaches the real router.
-				HF_TOKEN: "stub-token",
 			},
 		},
 	);
@@ -237,7 +238,7 @@ async function shot(name, title, cols, rows) {
 async function session(cols, rows, fn) {
 	startPi(cols, rows);
 	try {
-		await waitFor(/Qwen\/Qwen3\.8-27B:wafer/);
+		await waitFor(/qwen3\.5-9b/);
 		await sleep(1200);
 		await fn();
 	} finally {
@@ -264,7 +265,7 @@ const scenes = {
 				script,
 				JSON.stringify([
 					{
-						text: "About **9 minutes** at this pace. @worker-1 has already stubbed the reader API (#5), so @worker-2 starts on `cli.py` as soon as a turn frees up; at most two members run a turn at once on the pinned wafer route. I'm posting your GiB request to @worker-2 as #6 so it lands before it writes the size column, and I'll tell you here when",
+						text: "About **9 minutes** at this pace. @worker-1 has already stubbed the reader API (#5), so @worker-2 starts on `cli.py` as soon as a turn frees up; at most two members run a turn at once. I'm posting your GiB request to @worker-2 as #6 so it lands before it writes the size column, and I'll tell you here when",
 						hang: true,
 						prompt: 5400,
 					},
@@ -311,7 +312,7 @@ try {
 		await scenes[name]();
 	}
 	const calls = existsSync(routerLog) ? execFileSync("wc", ["-l", routerLog], { encoding: "utf8" }).trim() : "0";
-	console.log(`stub router requests: ${calls}`);
+	console.log(`stub server requests: ${calls}`);
 } finally {
 	await stopPi();
 	router.kill();

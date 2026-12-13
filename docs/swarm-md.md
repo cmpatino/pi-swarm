@@ -1,6 +1,6 @@
 # SWARM.md and settings
 
-SWARM.md is the prompt layer of a swarm. Its sections make up each member's prompt, the messages that wake a member or the coordinator, the run's keep-going, time-warning and final messages, and the descriptions of the board tools. The extension ships a default, [src/prompts/SWARM.md](../src/prompts/SWARM.md), adapted from the team's [aops-math prompt](https://github.com/huggingface/legion/blob/61db7a0e3ff286648971bf15ba2963336cb37978/experiments/aops-math/team.md) for coding work.
+SWARM.md is the prompt layer of a swarm. Its sections make up each member's prompt, the messages that wake a member or the coordinator, the run's keep-going, time-warning and final messages, and the descriptions of the board tools. The extension ships a default for coding work, [src/prompts/SWARM.md](../src/prompts/SWARM.md).
 
 ## Where it comes from
 

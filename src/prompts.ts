@@ -10,7 +10,7 @@ import type { MemberRole } from "./types.ts";
 export const BUNDLED_SWARM_MD = join(dirname(fileURLToPath(import.meta.url)), "prompts", "SWARM.md");
 /**
  * SWARM.md files that win over the project's, separated by the path delimiter and laid over each
- * other in order (a benchmark harness uses it to A/B variants, e.g. prompts plus a tool-description file).
+ * other in order (e.g. to compare prompt variants, or prompts plus a tool-description file).
  */
 export const SWARM_MD_ENV = "PI_SWARM_MD";
 

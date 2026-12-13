@@ -1,4 +1,4 @@
-// Where the UI gets swarm state. M0 uses fixtures; the controller implements the same seam.
+// Where the UI gets swarm state: fixtures for `/swarm demo`, or the controller for a real run.
 import { fixtureSnapshot, type Scene } from "./fixtures/gguf-peek.ts";
 import type { HostedModel, SwarmPlan, SwarmSnapshot } from "./types.ts";
 

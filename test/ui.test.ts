@@ -2,6 +2,7 @@ import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { fixturePlan, fixtureSnapshot, SCENES, type Scene } from "../src/fixtures/gguf-peek.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
+import type { HostedModel } from "../src/types.ts";
 import { BoardView } from "../src/ui/board.ts";
 import { clip, duration, type RenderKit, type Th, tokens, usd } from "../src/ui/format.ts";
 import { plainKit } from "../src/ui/plain.ts";
@@ -18,6 +19,16 @@ const ansiKit: RenderKit = { ...plainKit, theme: ansiTheme };
 const policy: SwarmPolicy = { ...DEFAULT_POLICY };
 const WIDTHS = [160, 148, 120, 100, 80, 60];
 const ROWS = 42;
+// A priced HF router model pinned to one provider, for the pin and cost lines.
+const HOSTED: HostedModel = {
+	provider: "huggingface",
+	model: "Qwen/Qwen3.8-27B",
+	pin: "wafer",
+	route: "HF router",
+	contextWindow: 262_144,
+	maxOutputTokens: 32_768,
+	price: { input: 0.06, output: 1.96 },
+};
 
 const plain = (lines: string[]) => lines.map((l) => stripTerminalSequences(l).trimEnd()).join("\n");
 
@@ -58,12 +69,20 @@ describe("every screen fits its width", () => {
 
 describe("screen text", () => {
 	it("plan card names the hosted model, pin, merge policy and every member", () => {
-		const text = plain(planLines(plainKit, fixturePlan(), policy, { expanded: true, started: false }, 148));
+		const text = plain(
+			planLines(plainKit, fixturePlan(undefined, HOSTED), policy, { expanded: true, started: false }, 148),
+		);
 		expect(text).toContain("Qwen/Qwen3.8-27B:wafer");
 		expect(text).toContain("pinned to wafer");
 		expect(text).toContain("you merge verified branches; the coordinator proposes the merge");
 		for (const id of ["@coordinator", "@worker-1", "@worker-2", "@verifier", "@monitor"]) expect(text).toContain(id);
 		expect(text).toMatchSnapshot();
+	});
+
+	it("plan card for a local model names its provider and estimates no cost", () => {
+		const text = plain(planLines(plainKit, fixturePlan(), policy, { expanded: true, started: false }, 148));
+		expect(text).toContain("qwen3.5-9b · llamacpp for every member and retry · 66k context");
+		expect(text).not.toMatch(/unpinned|^cost/m);
 	});
 
 	it("plan collapses to one line after start", () => {
@@ -94,14 +113,18 @@ describe("screen text", () => {
 	});
 
 	it("tray shows the hosted-model footer instead of slot columns", () => {
-		const text = plain(trayLines(plainKit, fixtureSnapshot("running"), policy, 148));
+		const text = plain(trayLines(plainKit, fixtureSnapshot("running", undefined, HOSTED), policy, 148));
 		expect(text).toContain("Qwen/Qwen3.8-27B:wafer · HF router · pinned to wafer · ≤2 turns at once");
+		const local = plain(trayLines(plainKit, fixtureSnapshot("running"), policy, 148));
+		expect(local).toContain("qwen3.5-9b · llamacpp · ≤2 turns at once");
 		expect(text).not.toMatch(/slot|tok\/s|GB/);
 		expect(text).toMatchSnapshot();
 	});
 
 	it("tray shows the budget when one is set", () => {
-		const text = plain(trayLines(plainKit, fixtureSnapshot("running"), { ...policy, budgetUsd: 2 }, 148));
+		const text = plain(
+			trayLines(plainKit, fixtureSnapshot("running", undefined, HOSTED), { ...policy, budgetUsd: 2 }, 148),
+		);
 		expect(text).toMatch(/\$0\.\d+ of \$2\.00/);
 	});
 
