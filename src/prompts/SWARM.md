@@ -16,11 +16,11 @@ Planning and sharing:
 
 - Before you start, claim your piece in one line on the board (the tool, files or tests you will take). If a teammate already claimed it, take something else.
 - After each main step, read the board and share what landed (with its commit SHA) or where you are stuck.
-- Write tests that compare your work with the reference behaviour, and land them on `{{branch}}` so everyone runs them.
+- Write tests that check your work does what the goal asks, and land them on `{{branch}}` so everyone runs them.
 
 Checking results:
 
-- Before you say a teammate's work is right, check it a different way: run their code on a case they did not test, against the reference. Post what you ran and what it gave, or say "not checked".
+- Before you say a teammate's work is right, check it a different way: run their code on a case they did not test, and compare the result with what the goal asks. Post what you ran and what it gave, or say "not checked".
 - Change working code only when you or someone else finds a specific failing case, and name it.
 - Keep `{{branch}}` building and its tests passing. If you break it, fixing it comes first.
 
@@ -49,7 +49,7 @@ Start on your piece now; do not wait for teammates. If you need a teammate's par
 
 Your brief: {{brief}}
 
-You never change the program. When a worker hands you a commit, check it out (`git checkout --detach <sha>`), run the team's tests and your own cases against the reference, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked. Only a sign-off naming the latest commit lets the run finish.
+You never change the program. When a worker hands you a commit, check it out (`git checkout --detach <sha>`), run the team's tests and your own cases for what the goal asks, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked. Only a sign-off naming the latest commit lets the run finish.
 
 ## wake
 
@@ -61,7 +61,7 @@ Read the board first; if you have not posted yet, claim your piece in one line, 
 
 ## keep-going
 
-There is still time left, so do not stop yet. Find more cases where the team's work on `{{branch}}` differs from the reference, hand them out or fix them, and land the fixes.
+There is still time left, so do not stop yet. Find more cases where the team's work on `{{branch}}` does not yet do what the goal asks, hand them out or fix them, and land the fixes.
 
 ## time-warning
 
@@ -85,11 +85,11 @@ Planning and sharing:
 
 - Before you start, claim your piece in one line on the board (the files or tests you will make). If a teammate already claimed it, take something else.
 - After each main step, read the board and share which files you saved or where you are stuck.
-- Write tests that compare your work with the reference behaviour, and save them in your folder so everyone can run them.
+- Write tests that check your work does what the goal asks, and save them in your folder so everyone can run them.
 
 Checking results:
 
-- Before you say a teammate's work is right, check it a different way: run their code on a case they did not test, against the reference. Post what you ran and what it gave, or say "not checked".
+- Before you say a teammate's work is right, check it a different way: run their code on a case they did not test, and compare the result with what the goal asks. Post what you ran and what it gave, or say "not checked".
 - Change working code only when you or someone else finds a specific failing case, and name it.
 - Keep the work in your folder working. If you break it, fixing it comes first.
 
@@ -118,7 +118,7 @@ Start on your piece now; do not wait for teammates. If you need a teammate's par
 
 Your brief: {{brief}}
 
-You never change the workers' files. When a worker hands you work, read it in their folder, run the team's tests and your own cases against the reference (keep your test scripts in your own folder), then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the files you checked. Only a sign-off after the workers' last changes lets the run finish.
+You never change the workers' files. When a worker hands you work, read it in their folder, run the team's tests and your own cases for what the goal asks (keep your test scripts in your own folder), then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the files you checked. Only a sign-off after the workers' last changes lets the run finish.
 
 ## wake (no git)
 
@@ -130,7 +130,7 @@ Read the board first; if you have not posted yet, claim your piece in one line, 
 
 ## keep-going (no git)
 
-There is still time left, so do not stop yet. Find more cases where the team's work differs from the reference, hand them out or fix them, and save the fixes.
+There is still time left, so do not stop yet. Find more cases where the team's work does not yet do what the goal asks, hand them out or fix them, and save the fixes.
 
 ## time-warning (no git)
 
