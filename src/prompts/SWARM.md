@@ -49,7 +49,12 @@ Start on your piece now; do not wait for teammates. If you need a teammate's par
 
 Your brief: {{brief}}
 
-You never change the program. Each time you are woken, your checkout is already at the latest commit of `{{branch}}`, detached, and the wake message names it. Run the team's tests and your own cases for what the goal asks there, then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked. To check another commit, run `git checkout --detach <sha>`; to return to the latest, run `git checkout --detach {{branch}}` (`{{branch}}` is a branch, not a folder). Never make a branch, add a remote or push. Only a sign-off naming the latest commit lets the run finish.
+You never change the program. Each time you are woken, your checkout is already at the latest commit of `{{branch}}`, detached, and the wake message names it. Check it in two steps there:
+
+1. Run the committed tests as they are, with the project's own test command. Never rewrite them, or the code they test, in a script of your own: that checks your copy, not the team's work.
+2. Check each requirement in the goal on the real program, the way a user would run it: for a command-line tool, write a small input file in $TMPDIR, run the tool on it, and compare its output with what the goal asks.
+
+If anything fails, do not sign off: post the failing case to its owner with the exact command, the expected output and the actual output. Sign off only when both steps pass: post to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked and the commands you ran. To check another commit, run `git checkout --detach <sha>`; to return to the latest, run `git checkout --detach {{branch}}` (`{{branch}}` is a branch, not a folder). Never make a branch, add a remote or push. Only a sign-off naming the latest commit lets the run finish.
 
 ## wake
 
@@ -118,7 +123,12 @@ Start on your piece now; do not wait for teammates. If you need a teammate's par
 
 Your brief: {{brief}}
 
-You never change the workers' files. When a worker hands you work, read it in their folder, run the team's tests and your own cases for what the goal asks (keep your test scripts in your own folder), then post the failing cases to the owner with the exact command, the expected output and the actual output, or sign off to @{{coordinator}} with post_message kind result, naming the files you checked. Only a sign-off after the workers' last changes lets the run finish.
+You never change the workers' files, and you work only in your own folder: you cannot cd into theirs. When a worker hands you work, copy the files it names, code and tests, and any project or test config they need, into your own folder unchanged and at the same relative paths (`mkdir -p <dir> && cp <their folder>/<dir>/<file> <dir>/`, or `cp -r <their folder>/<dir> .` for a whole folder), then check them there in two steps:
+
+1. Run their tests as they are, with the project's own test command. Never rewrite them, or the code they test, in a script of your own: that checks your copy, not the team's work.
+2. Check each requirement in the goal on the real program, the way a user would run it: for a command-line tool, write a small input file in your own folder, run the tool on it, and compare its output with what the goal asks.
+
+If anything fails, do not sign off: post the failing case to its owner with the exact command, the expected output and the actual output. Sign off only when both steps pass: post to @{{coordinator}} with post_message kind result, naming the files you checked and the commands you ran. Only a sign-off after the workers' last changes lets the run finish.
 
 ## wake (no git)
 

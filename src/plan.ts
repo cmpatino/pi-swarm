@@ -142,8 +142,8 @@ const planExample = (git: boolean): string =>
 				id: "verifier",
 				role: "verifier",
 				brief: git
-					? "Runs the tests on each handed-off commit; signs off to @coordinator naming the SHA."
-					: "Runs the tests on each handoff; signs off to @coordinator naming the files.",
+					? "Runs the committed tests as they are on each handed-off commit, then runs the program on a real input for each requirement of the goal; signs off to @coordinator naming the SHA only if all pass."
+					: "Runs the workers' tests as they are on each handoff, then runs the program on a real input for each requirement of the goal; signs off to @coordinator naming the files only if all pass.",
 			},
 		],
 	});
@@ -154,7 +154,7 @@ export const planningPrompt = (goal: string, opts: { git?: boolean } = {}): stri
 		"",
 		"Use at most 3 read or ls calls first, just enough to split the work. Then your reply must be one swarm_plan",
 		"tool call with a short id, the goal, and 2-4 members: workers that each own distinct files, and one verifier",
-		"that runs the tests. Each brief names the owner's files, what done looks like, and who to @mention when finished.",
+		"that runs the committed tests and checks each requirement of the goal on the real program. Each brief names the owner's files, what done looks like, and who to @mention when finished.",
 		'A plan written as text does nothing: no swarm exists until swarm_plan returns "Started swarm".',
 		`Example arguments: ${planExample(opts.git !== false)}`,
 		...(opts.git === false

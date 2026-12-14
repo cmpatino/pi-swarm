@@ -5,16 +5,21 @@ import { createHash } from "node:crypto";
 import {
 	accessSync,
 	constants,
+	cpSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	readFileSync,
 	readlinkSync,
+	realpathSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { inside } from "../paths.ts";
 
 const run = promisify(execFile);
 
@@ -151,14 +156,54 @@ export interface CheckoutState {
 
 const hash = (data: string | Buffer) => createHash("sha1").update(data).digest("hex");
 
-/** A file's contents as a hash, without reading huge files whole: those go by size and time. */
-function fingerprint(path: string): string {
-	const st = lstatSync(path, { throwIfNoEntry: false });
+/**
+ * A file's contents as a hash, without reading huge files whole: those go by size and time. A
+ * repository nested in the checkout (a submodule, which git status lists as one entry) goes by
+ * its own HEAD, index and uncommitted files, so a further edit inside a dirty submodule is seen.
+ */
+async function fingerprint(path: string): Promise<string> {
+	const st = lstatIfAny(path);
 	if (!st) return "missing";
 	if (st.isSymbolicLink()) return `link:${hash(readlinkSync(path))}`;
-	if (st.isDirectory()) return "folder";
+	if (st.isDirectory()) return existsSync(join(path, ".git")) ? `repo:${await repoFingerprint(path)}` : "folder";
 	if (st.size > 64 * 1024 * 1024) return `size:${st.size}:${st.mtimeMs}`;
 	return hash(readFileSync(path));
+}
+
+/**
+ * The entries of `git status --porcelain -z`: `XY path`, then, for a rename or copy, its source
+ * path as a record of its own.
+ */
+function statusEntries(out: string): { xy: string; path: string; from?: string }[] {
+	const records = out.split("\0");
+	const entries: { xy: string; path: string; from?: string }[] = [];
+	for (let i = 0; i < records.length; i++) {
+		const e = records[i]!;
+		if (e.length < 4) continue;
+		const xy = e.slice(0, 2);
+		const entry: { xy: string; path: string; from?: string } = { xy, path: e.slice(3) };
+		if (xy[0] === "R" || xy[0] === "C") entry.from = records[++i] || undefined;
+		entries.push(entry);
+	}
+	return entries;
+}
+
+/** Every path `git status --porcelain -z` names, a rename's source included. */
+const statusPaths = (out: string) => statusEntries(out).flatMap((e) => (e.from ? [e.path, e.from] : [e.path]));
+
+async function repoFingerprint(dir: string): Promise<string> {
+	const g = async (...args: string[]) =>
+		(await run("git", ["--no-optional-locks", ...args], { cwd: dir, maxBuffer: 64 * 1024 * 1024 })).stdout;
+	try {
+		const head = await g("rev-parse", "--verify", "-q", "HEAD").catch(() => "");
+		const index = hash(await g("ls-files", "--stage", "-z"));
+		const status = await g("status", "--porcelain", "-z", "-uall");
+		const files: string[] = [];
+		for (const path of statusPaths(status)) files.push(`${path} ${await fingerprint(join(dir, path))}`);
+		return hash([head, index, status, ...files].join("\n"));
+	} catch {
+		return "unreadable";
+	}
 }
 
 /**
@@ -171,22 +216,13 @@ export async function checkoutState(root: string, ignore?: string): Promise<Chec
 		(await run("git", ["--no-optional-locks", ...args], { cwd: root, maxBuffer: 64 * 1024 * 1024 })).stdout;
 	const branch = (await g("symbolic-ref", "-q", "--short", "HEAD").catch(() => "")).trim();
 	const head = (await g("rev-parse", "--verify", "-q", "HEAD^{commit}").catch(() => "")).trim();
-	// -z: paths exactly as they are, renames as "XY new\0old".
-	const entries = (await g("status", "--porcelain", "-z", "-uall")).split("\0");
+	// -z: paths exactly as they are, a rename's source as a record of its own.
 	const lines: string[] = [];
 	const files: Record<string, string> = {};
-	for (let i = 0; i < entries.length; i++) {
-		const e = entries[i]!;
-		if (e.length < 4) continue;
-		const xy = e.slice(0, 2);
-		const path = e.slice(3);
-		lines.push(`${xy} ${path}`);
-		files[path] = fingerprint(join(root, path));
-		// A rename or copy names its source next.
-		if (xy[0] === "R" || xy[0] === "C") {
-			const from = entries[++i];
-			if (from) files[from] = fingerprint(join(root, from));
-		}
+	for (const e of statusEntries(await g("status", "--porcelain", "-z", "-uall"))) {
+		lines.push(`${e.xy} ${e.path}`);
+		files[e.path] = await fingerprint(join(root, e.path));
+		if (e.from) files[e.from] = await fingerprint(join(root, e.from));
 	}
 	const common = resolve(root, (await g("rev-parse", "--git-common-dir")).trim());
 	const configFile = join(common, "config");
@@ -349,4 +385,92 @@ export function gitWrapper(runDir: string): string | undefined {
 	mkdirSync(bin, { recursive: true });
 	writeFileSync(join(bin, "git"), GIT_WRAPPER, { mode: 0o755 });
 	return bin;
+}
+
+/** lstat, or undefined when nothing is there, including when an ancestor is now a file. */
+function lstatIfAny(path: string) {
+	try {
+		return lstatSync(path, { throwIfNoEntry: false });
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+		throw err;
+	}
+}
+
+/**
+ * Make the folder `rel` inside `root`, one component at a time, refusing any component that is
+ * already there as something other than a real folder (a link copied in earlier, say), so nothing
+ * is ever made outside `root`.
+ */
+export function mkdirInside(root: string, rel: string): void {
+	let cur = root;
+	for (const part of rel.split(/[\\/]+/).filter((x) => x && x !== ".")) {
+		if (part === "..") throw new Error(`refusing to make ${rel} outside ${root}`);
+		cur = join(cur, part);
+		const st = lstatSync(cur, { throwIfNoEntry: false });
+		if (!st) mkdirSync(cur);
+		else if (!st.isDirectory()) throw new Error(`refusing to make ${rel} in ${root}: ${part} is not a folder`);
+	}
+}
+
+/**
+ * Before a forced checkout of `target` in `worktree`, keep what it would destroy: files changed
+ * from HEAD are copied, and untracked or ignored files and folders (a repository of the member's
+ * own, say) at a path `target` tracks, needs as a folder, or puts files under, are moved, into a
+ * new folder under `parent` at the same relative paths. `parent` must be the controller's, not
+ * the member's: the new folder is made fresh, and nothing is written outside it. Returns the
+ * folder (undefined when nothing was kept), the paths kept, in order, and what stopped it early.
+ */
+export async function setAside(
+	worktree: string,
+	target: string,
+	parent: string,
+	prefix: string,
+): Promise<{ dir: string | undefined; kept: string[]; error?: string }> {
+	const list = async (...args: string[]) =>
+		(await run("git", args, { cwd: worktree, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\0").filter(Boolean);
+	const tracked = new Set(await list("ls-tree", "-r", "-z", "--name-only", target));
+	const folders = new Set<string>();
+	for (const p of tracked) for (let d = dirname(p); d !== "."; d = dirname(d)) folders.add(d);
+	const inTheWay = (p: string) => {
+		if (tracked.has(p) || folders.has(p)) return true;
+		for (let d = dirname(p); d !== "."; d = dirname(d)) if (tracked.has(d)) return true;
+		return false;
+	};
+	let dir: string | undefined;
+	let real = "";
+	const kept: string[] = [];
+	const keep = (entry: string, move: boolean) => {
+		// git lists an untracked repository as "path/".
+		const p = entry.replace(/\/+$/, "");
+		const from = join(worktree, p);
+		const st = lstatIfAny(from);
+		// A changed submodule stays where it is: the checkout does not remove it.
+		if (!st || (st.isDirectory() && !move)) return;
+		if (!dir) {
+			mkdirSync(parent, { recursive: true });
+			dir = mkdtempSync(join(parent, prefix));
+			real = realpathSync(dir);
+		}
+		const to = join(dir, p);
+		// Only folders made here, inside the fresh one: never follow a link out of it.
+		mkdirInside(dir, dirname(p));
+		if (!inside(real, realpathSync(dirname(to)))) throw new Error(`refusing to keep ${p} outside ${dir}`);
+		cpSync(from, to, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+		if (move) rmSync(from, { recursive: true, force: true });
+		kept.push(p);
+	};
+	try {
+		// Moves first: a file or link in place of a tracked folder goes before its old files are read.
+		// An untracked repository inside the checkout is one entry ("path/"), kept whole.
+		for (const p of await list("ls-files", "--others", "-z")) {
+			const name = p.replace(/\/+$/, "");
+			const under = p.endsWith("/") && [...tracked, ...folders].some((t) => t.startsWith(`${name}/`));
+			if (inTheWay(name) || under) keep(p, true);
+		}
+		for (const p of await list("diff", "--name-only", "-z", "HEAD")) keep(p, false);
+	} catch (err) {
+		return { dir, kept, error: (err as Error).message };
+	}
+	return { dir, kept };
 }

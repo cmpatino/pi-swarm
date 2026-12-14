@@ -1,6 +1,6 @@
 // End-to-end tests of the controller with real Pi children and a scripted stub model.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -83,6 +83,28 @@ function land(c: SwarmController, cwd: string, report = true): string {
 	if (report)
 		c.board.postSync("verifier", { text: `Verified ${commit.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
 	return commit;
+}
+
+/** Land a commit adding `path` on `branch`, built in a private index (no checkout holds the branch). */
+function landFile(cwd: string, branch: string, path: string, content: string): string {
+	const index = join(mkdtempSync(join(tmpdir(), "swarm-index-")), "index");
+	const g = (...a: string[]) =>
+		execFileSync("git", a, { cwd, encoding: "utf8", env: { ...process.env, GIT_INDEX_FILE: index } }).trim();
+	const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd, input: content, encoding: "utf8" }).trim();
+	g("read-tree", branch);
+	g("update-index", "--add", "--cacheinfo", `100644,${blob},${path}`);
+	const commit = g("commit-tree", g("write-tree"), "-p", branch, "-m", `add ${path}`);
+	g("update-ref", `refs/heads/${branch}`, commit);
+	return commit;
+}
+
+/**
+ * Whether the controller has parked `id` and its turn has settled. A post that lands before then
+ * (while its swarm_wait is still on the way) is handed over in the same turn, not as a new wake.
+ */
+function parked(c: SwarmController, id: string): boolean {
+	const m = c.snapshot().members.find((x) => x.id === id);
+	return m?.state === "waiting" && m.activity.startsWith("parked") && m.wakes > 0;
 }
 
 function plan(): SwarmPlan {
@@ -436,20 +458,34 @@ describe("SwarmController with real Pi children", () => {
 			const base = g(cwd, "rev-parse", c.branch);
 			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 0), 30_000, "verifier's first turn");
 			expect(wakeOf(0)).toContain(`Your checkout is now at ${base.slice(0, 7)}, the latest commit of`);
-			await until(() => mine().some((r) => r.member === "verifier" && r.step === 1), 30_000, "verifier parked");
-			// A worker lands a commit; the verifier changed a tracked file and left a file of its own.
-			const landed = land(c, cwd, false);
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			// A worker lands test_case.py; the verifier changed a tracked file and left files of its own,
+			// one of them at the path the landed commit now tracks.
+			const landed = landFile(cwd, c.branch, "test_case.py", "landed test\n");
 			writeFileSync(join(vwt, "README.md"), "verifier's edit\n");
 			writeFileSync(join(vwt, "my_case.py"), "x\n");
+			writeFileSync(join(vwt, "test_case.py"), "verifier's case\n");
 			c.board.postSync("worker-1", { text: `Landed ${landed.slice(0, 7)}, @verifier please check` });
 			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 1), 30_000, "verifier woken");
 			expect(wakeOf(1)).toContain(
-				`Your checkout is now at ${landed.slice(0, 7)}, the latest commit of \`${c.branch}\`. Run the tests there; a sign-off must name ${landed.slice(0, 7)}.`,
+				`Your checkout is now at ${landed.slice(0, 7)}, the latest commit of \`${c.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${landed.slice(0, 7)}.`,
 			);
 			expect(g(vwt, "rev-parse", "HEAD")).toBe(landed);
 			expect(() => g(vwt, "symbolic-ref", "-q", "HEAD")).toThrow();
 			expect(readFileSync(join(vwt, "README.md"), "utf8")).toBe("hi\n");
 			expect(readFileSync(join(vwt, "my_case.py"), "utf8")).toBe("x\n");
+			expect(readFileSync(join(vwt, "test_case.py"), "utf8")).toBe("landed test\n");
+			// What the forced checkout would have destroyed is in the verifier's scratch folder, and the
+			// wake message says where.
+			// In a fresh folder of the controller's, under the run's kept/, not in the verifier's scratch.
+			const [name, ...more] = readdirSync(join(c.runDir, "kept", "verifier"));
+			expect(more).toEqual([]);
+			expect(name).toMatch(/^wake-2-/);
+			const kept = join(c.runDir, "kept", "verifier", name!);
+			expect(readFileSync(join(kept, "README.md"), "utf8")).toBe("verifier's edit\n");
+			expect(readFileSync(join(kept, "test_case.py"), "utf8")).toBe("verifier's case\n");
+			expect(existsSync(join(kept, "my_case.py"))).toBe(false);
+			expect(wakeOf(1)).toContain(`were put in ${kept}: test_case.py, README.md.`);
 			// Workers' wakes say nothing of it.
 			expect(
 				JSON.stringify(
@@ -458,6 +494,51 @@ describe("SwarmController with real Pi children", () => {
 						.map((r) => r.messages),
 				),
 			).not.toContain("Your checkout is now at");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("tells the verifier and the board when its checkout could not follow the team branch", async () => {
+		const cwd = repo();
+		const c = controller(cwd);
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const vwt = join(c.runDir, "worktrees", "verifier");
+		const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+		const wakeOf = (turn: number) =>
+			JSON.stringify(mine().find((r) => r.member === "verifier" && r.turn === turn && r.step === 0)?.messages);
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+		};
+		try {
+			await c.start();
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			const base = g(vwt, "rev-parse", "HEAD");
+			const landed = landFile(cwd, c.branch, "test_case.py", "landed test\n");
+			// Something holds the verifier's index: git cannot check out there.
+			writeFileSync(join(g(vwt, "rev-parse", "--absolute-git-dir"), "index.lock"), "");
+			c.board.postSync("worker-1", { text: `Landed ${landed.slice(0, 7)}, @verifier please check` });
+			await until(() => mine().some((r) => r.member === "verifier" && r.turn === 1), 30_000, "verifier woken");
+			expect(g(vwt, "rev-parse", "HEAD")).toBe(base);
+			expect(wakeOf(1)).toContain(
+				`Your checkout could not be moved to ${landed.slice(0, 7)}, the latest commit of \`${c.branch}\``,
+			);
+			expect(wakeOf(1)).toContain(`it is still at ${base.slice(0, 7)}. Run git checkout --detach ${c.branch} there`);
+			const last = mine()
+				.find((r) => r.member === "verifier" && r.turn === 1 && r.step === 0)!
+				.messages.at(-1);
+			expect(JSON.stringify(last)).not.toContain("Your checkout is now at");
+			expect(
+				c.board.entries.some(
+					(e) =>
+						e.kind === "system" &&
+						e.text.startsWith(`@verifier's checkout could not follow \`${c.branch}\` to ${landed.slice(0, 7)}: `),
+				),
+			).toBe(true);
 		} finally {
 			hook = undefined;
 			await c.stop();
