@@ -1,6 +1,6 @@
 // End-to-end tests of the controller with real Pi children and a scripted stub model.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -8,12 +8,13 @@ import {
 	COORDINATOR_POSTS_PER_TURN,
 	type FinishRefusal,
 	type RunResults,
+	STUCK_WAKES,
 	SwarmController,
 } from "../src/controller/controller.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
-import { type Script, StubModel } from "./helpers/stub-model.ts";
+import { type Call, type Script, StubModel } from "./helpers/stub-model.ts";
 
 const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
 const MEMBER_EXT = resolve("src/member.ts");
@@ -1418,7 +1419,7 @@ describe("SwarmController with real Pi children", () => {
 			expect(prompt).not.toMatch(/git push|git rebase/);
 			// The coordinator's wake has the folder rule: no branch, no commit.
 			const wake = c.coordinatorWake();
-			expect(wake).toContain("Call swarm_finish when @verifier has signed off on every worker's latest handoff.");
+			expect(wake).toContain("Call swarm_finish when @verifier has signed off on the workers' files as they are now.");
 			expect(wake).toContain(
 				"If a post above is @verifier's sign-off after the workers' last changes, call swarm_finish now.",
 			);
@@ -1433,6 +1434,12 @@ describe("SwarmController with real Pi children", () => {
 			// A post that is not a sign-off (no kind result) does not count.
 			c.board.postSync("verifier", { text: "@coordinator checking reader.py now" });
 			expect(((await c.finish("Done")) as FinishRefusal).refused).toContain("@verifier has not signed off");
+			// A sign-off without the workers' files in the verifier's folder covers nothing.
+			c.board.postSync("verifier", { text: "reader.py checked. @coordinator signed off.", kind: "result" });
+			expect(((await c.finish("Done")) as FinishRefusal).refused).toContain(
+				"@verifier did not check the workers' files as they are: notes/a.txt (@worker-1's), reader.py (@worker-1's) are not in its folder.",
+			);
+			cpSync(folder("worker-1"), folder("verifier"), { recursive: true });
 			c.board.postSync("verifier", { text: "reader.py checked. @coordinator signed off.", kind: "result" });
 			// An edit after the sign-off undoes it.
 			writeFileSync(join(folder("worker-1"), "reader.py"), "x = 2\n");
@@ -1446,18 +1453,263 @@ describe("SwarmController with real Pi children", () => {
 			expect(r.outcome).toBe("done");
 			expect(r.output).toEqual({
 				dir: join(cwd, "swarm-output", c.runId),
-				copied: [join("worker-1", "notes", "a.txt")],
+				copied: [join("worker-1", "notes", "a.txt"), join("verifier", "notes", "a.txt"), join("verifier", "reader.py")],
 				skipped: [join("worker-1", "reader.py")],
 			});
 			expect(readFileSync(join(out, "reader.py"), "utf8")).toBe("mine\n");
 			expect(readFileSync(join(out, "notes", "a.txt"), "utf8")).toBe("a\n");
 			expect(c.board.entries.at(-1)?.text).toMatch(
-				/1 files collected in .*kept the existing worker-1\/reader.py \(not overwritten\)/,
+				/3 files collected in .*kept the existing worker-1\/reader.py \(not overwritten\)/,
 			);
 		} finally {
 			await c.stop();
 		}
 	}, 90_000);
+
+	describe("without git, a sign-off covers the files the run delivers", () => {
+		/** Two workers and a verifier, each in a folder of its own. */
+		const folderTeam = (): SwarmPlan => {
+			const p = folderPlan();
+			const worker2 = {
+				id: "worker-2",
+				role: "worker" as const,
+				workspace: { kind: "folder" as const },
+				brief: "Tests",
+			};
+			return { ...p, members: [...p.members.slice(0, 2), worker2, ...p.members.slice(2)] };
+		};
+		const idle = (r: Parameters<Script>[0]) => (r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" });
+		const everyoneParked = (c: SwarmController) => ["worker-1", "worker-2", "verifier"].every((id) => parked(c, id));
+
+		it("a worker that hands off to another worker, as its brief says, does not hold up the finish", async () => {
+			// nogit trial 1: worker-1's brief said "then @mention @worker-2", so it never posted to the
+			// verifier, and the finish was refused for want of its handoff although the verifier had signed
+			// off on exactly the files the run delivered.
+			const cwd = mkdtempSync(join(tmpdir(), "swarm-norepo-"));
+			const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300, plan: folderTeam() });
+			hook = (r) => {
+				const seen = JSON.stringify(r.messages);
+				if (r.member === "worker-1" && r.turn === 0) {
+					if (r.step === 1)
+						return { tool: "bash", args: { command: "printf 'def count(t):\\n    return len(t)\\n' > count.py" } };
+					if (r.step === 2)
+						return { tool: "post_message", args: { text: "W1-DONE count.py is in my folder, @worker-2" } };
+				}
+				if (r.member === "worker-2" && seen.includes("W1-DONE") && !seen.includes("W2-DONE")) {
+					if (r.step === 1) return { tool: "bash", args: { command: "printf 'import count\\n' > test_count.py" } };
+					if (r.step === 2) return { tool: "post_message", args: { text: "W2-DONE test_count.py saved, @verifier" } };
+				}
+				if (r.member === "verifier" && seen.includes("W2-DONE") && !seen.includes("V-SIGNED")) {
+					if (r.step === 1)
+						return {
+							tool: "bash",
+							args: { command: "cp -r ../worker-1/. . && cp -r ../worker-2/. . && python3 -c 'import count'" },
+						};
+					if (r.step === 2)
+						return {
+							tool: "post_message",
+							args: { text: "V-SIGNED count.py and test_count.py pass. @coordinator signed off.", kind: "result" },
+						};
+				}
+				return r.member === "coordinator" ? undefined : idle(r);
+			};
+			try {
+				await c.start();
+				await until(
+					() => c.board.entries.some((e) => e.text.startsWith("V-SIGNED")) && everyoneParked(c),
+					60_000,
+					"the verifier's sign-off",
+				);
+				// worker-1 posted only to worker-2.
+				expect(c.board.entries.filter((e) => e.from === "worker-1").map((e) => e.to)).toEqual([["worker-2"]]);
+				const r = (await c.finish("Done")) as RunResults;
+				expect(r.outcome).toBe("done");
+			} finally {
+				hook = undefined;
+				await c.stop();
+			}
+		}, 120_000);
+
+		it("counts only for the workers' files as they are, tested by the verifier's last command", async () => {
+			// nogit trial 2: worker-2 saved a stub count.py next to its tests; the verifier copied that,
+			// "fixed" it and signed off, while worker-1's real count.py failed the tests.
+			const cwd = mkdtempSync(join(tmpdir(), "swarm-norepo-"));
+			const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300, plan: folderTeam() });
+			const folder = (id: string) => join(c.runDir, "folders", id);
+			const from = stub.requests.length;
+			let job: Call[] = [];
+			let jobs = 0;
+			hook = (r) => {
+				if (r.member === "verifier" && r.turn > 0)
+					return r.step === 0 ? { tool: "read_board" } : (job[r.step - 1] ?? { tool: "swarm_wait" });
+				return r.member === "coordinator" ? undefined : idle(r);
+			};
+			const sign: Call = { tool: "post_message", args: { text: "Checked. @coordinator signed off.", kind: "result" } };
+			/** Wake the verifier to run `calls`, then wait until it parks; returns its sign-off's result. */
+			const verify = async (calls: Call[]) => {
+				job = [...calls, sign];
+				jobs++;
+				const turn = jobs;
+				c.board.postSync("worker-2", { text: "please check", to: ["verifier"] });
+				await until(
+					() =>
+						stub.requests
+							.slice(from)
+							.some((r) => r.member === "verifier" && r.turn === turn && r.step === job.length + 1),
+					30_000,
+					"sign-off",
+				);
+				await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+				const req = stub.requests
+					.slice(from)
+					.find((r) => r.member === "verifier" && r.turn === turn && r.step === job.length + 1);
+				return JSON.stringify(req?.messages.at(-1));
+			};
+			const refusal = async () => ((await c.finish("Done")) as FinishRefusal).refused;
+			try {
+				await c.start();
+				await until(() => everyoneParked(c), 30_000, "park");
+				writeFileSync(join(folder("worker-1"), "count.py"), "real\n");
+				writeFileSync(join(folder("worker-2"), "test_count.py"), "tests\n");
+				writeFileSync(join(folder("worker-2"), "count.py"), "stub\n");
+				// Caches written by running the code are not the workers' files.
+				mkdirSync(join(folder("worker-1"), "__pycache__"));
+				writeFileSync(join(folder("worker-1"), "__pycache__", "count.cpython-312.pyc"), "x");
+				const stale = await verify([
+					{ tool: "bash", args: { command: "cp -r ../worker-2/. . && echo fixed >> count.py" } },
+				]);
+				expect(stale).toContain(
+					"This sign-off does not count: @worker-1 and @worker-2 have different versions of count.py, so the run would deliver more than one.",
+				);
+				expect(await refusal()).toContain("@worker-1 and @worker-2 have different versions of count.py");
+				// worker-2 deletes its stub: the sign-off was for other files.
+				rmSync(join(folder("worker-2"), "count.py"));
+				expect(await refusal()).toContain("Files in the workers' folders changed after @verifier's sign-off");
+				// A sign-off on its "fixed" copy is not one on worker-1's file.
+				c.board.postSync("verifier", { text: "Checked again. @coordinator signed off.", kind: "result" });
+				expect(await refusal()).toContain(
+					"@verifier did not check the workers' files as they are: count.py (@worker-1's) is not the same in its folder.",
+				);
+				// It copies the files as they are, but writes a file after its last command ran.
+				const after = await verify([
+					{ tool: "bash", args: { command: "rm -f count.py && cp -r ../worker-1/. . && cp -r ../worker-2/. ." } },
+					{ tool: "write", args: { path: "notes.txt", content: "all good\n" } },
+				]);
+				expect(after).toContain("Your folder changed after your last command ran");
+				expect(await refusal()).toContain("its folder changed after its last command ran");
+				// Its last command ran on the workers' files as they are: the sign-off counts.
+				const ok = await verify([{ tool: "bash", args: { command: "cat count.py test_count.py" } }]);
+				expect(ok).not.toContain("does not count");
+				expect(ok).not.toContain("Your folder changed");
+				// Running the code again writes caches in the workers' folders: that changes nothing.
+				writeFileSync(join(folder("worker-1"), "__pycache__", "count.cpython-312.pyc"), "y");
+				expect(((await c.finish("Done")) as RunResults).outcome).toBe("done");
+			} finally {
+				hook = undefined;
+				await c.stop();
+			}
+		}, 120_000);
+
+		describe("a run where everyone stopped after a refused swarm_finish", () => {
+			const results = (c: SwarmController) => JSON.parse(readFileSync(join(c.board.dir, "results.json"), "utf8"));
+			/** nogit trials 1 and 4: the finish was refused, then every member was parked. */
+			async function stuckRun(verifierOnWake: (r: Parameters<Script>[0]) => ReturnType<Script> | undefined) {
+				const cwd = mkdtempSync(join(tmpdir(), "swarm-norepo-"));
+				const notices: string[] = [];
+				const mentions: BoardEntry[] = [];
+				const c = controller(cwd, {}, mentions, undefined, undefined, {
+					finishGraceMs: 300,
+					plan: folderTeam(),
+					onNotice: (m) => notices.push(m),
+				});
+				hook = (r) => {
+					if (r.member === "verifier" && JSON.stringify(r.messages).includes("the run is stuck until you act")) {
+						const h = verifierOnWake(r);
+						if (h) return h;
+					}
+					return r.member === "coordinator" ? undefined : idle(r);
+				};
+				await c.start();
+				await until(() => everyoneParked(c), 30_000, "park");
+				const folder = (id: string) => join(c.runDir, "folders", id);
+				writeFileSync(join(folder("worker-1"), "count.py"), "real\n");
+				writeFileSync(join(folder("worker-2"), "test_count.py"), "tests\n");
+				// The verifier signs off on copies it never made.
+				c.board.postSync("verifier", { text: "All pass. @coordinator signed off.", kind: "result" });
+				c.setCoordinatorBusy(true);
+				const first = (await c.finish("Done")) as FinishRefusal;
+				expect(first.refused).toContain("@verifier did not check the workers' files as they are");
+				expect(((await c.finish("Done")) as FinishRefusal).endTurn).toBe(true);
+				const wakes = c.snapshot().members.find((m) => m.id === "verifier")!.wakes;
+				// The coordinator's turn ends, and nothing else is pending.
+				c.setCoordinatorBusy(false);
+				return { c, notices, mentions, wakes };
+			}
+			/** Wait for `cond`, running the monitor's round (as its timer does every 30 s) meanwhile. */
+			async function monitored(c: SwarmController, cond: () => boolean, what: string) {
+				await until(
+					() => {
+						c.runMonitor();
+						return cond();
+					},
+					30_000,
+					what,
+				);
+			}
+
+			it("wakes the member who can unblock it with the refusal's reason, then stops when that changes nothing", async () => {
+				const { c, notices, wakes } = await stuckRun(() => undefined);
+				try {
+					await monitored(c, () => c.snapshot().phase === "stopped", "the run to stop");
+					const wake = c.board.entries.find((e) => e.from === "system" && e.to.includes("verifier"));
+					expect(wake?.text).toMatch(
+						/^@verifier swarm_finish was refused, and every member has stopped, so the run is stuck until you act\. It lacked:\n- verifier's sign-off \(#\d+\) does not count: verifier did not check the workers' files as they are: count\.py \(worker-1's\), test_count\.py \(worker-2's\) are not in its folder\./,
+					);
+					// It wakes the verifier alone, once; the explanation at the end, which names it, wakes no one.
+					expect(wake?.to).toEqual(["verifier"]);
+					expect(c.snapshot().members.find((m) => m.id === "verifier")!.wakes).toBe(wakes + 1);
+					expect(c.snapshot().members.find((m) => m.id === "worker-1")!.wakes).toBe(1);
+					const why =
+						"swarm_finish was refused, then every member stopped with nothing left to wake them, and waking @verifier with the reason changed nothing that lets it finish";
+					expect(notices.at(-1)).toContain(`The swarm stopped because it cannot go on: ${why}.`);
+					expect(notices.at(-1)).toContain("Still missing for a finish:\n- @verifier's sign-off");
+					expect(results(c).cannotGoOn.reason).toBe(why);
+					expect(results(c).outcome).toBe("stopped");
+				} finally {
+					hook = undefined;
+					await c.stop();
+				}
+			}, 90_000);
+
+			it(`wakes the coordinator once members have acted, and stops after ${STUCK_WAKES} wakes`, async () => {
+				// The verifier copies the files and tells a worker, but not the coordinator.
+				const { c, notices, mentions } = await stuckRun((r) => {
+					if (r.step === 1)
+						return { tool: "bash", args: { command: "cp -r ../worker-1/. . && cp -r ../worker-2/. ." } };
+					if (r.step === 2 && !JSON.stringify(r.messages).includes("copied your files"))
+						return { tool: "post_message", args: { text: "@worker-1 copied your files" } };
+					return undefined;
+				});
+				try {
+					await monitored(
+						c,
+						() =>
+							mentions.some((e) => e.from === "system" && e.text.startsWith("@coordinator every member has stopped")),
+						"the coordinator's wake",
+					);
+					expect(mentions.find((e) => e.from === "system")?.text).toContain(
+						"Members have posted or changed files since. If the verifier has now signed off on the latest work, call swarm_finish",
+					);
+					// Its turn ends with no finish: nothing is left to wake anyone, so the run stops.
+					await monitored(c, () => c.snapshot().phase === "stopped", "the run to stop");
+					expect(notices.at(-1)).toContain("waking @verifier, then @coordinator with the reason changed nothing");
+				} finally {
+					hook = undefined;
+					await c.stop();
+				}
+			}, 90_000);
+		});
+	});
 
 	it("a folder plan in a repository with no commits makes no branch", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "swarm-unborn-"));
@@ -1726,12 +1978,11 @@ describe("SwarmController with real Pi children", () => {
 				await c.start();
 				await until(() => allParked(c), 30_000, "members parked");
 				land(c, cwd, false);
-				// One refusal per coordinator turn, as when keep-going nudges wake it.
+				// One refusal per coordinator turn, as when keep-going nudges wake it. Each turn begins before
+				// the last one is reported over, so the run is never idle and no stuck wake is sent.
 				const refuse = async () => {
 					c.setCoordinatorBusy(true);
-					const r = (await c.finish("Verified")) as FinishRefusal;
-					c.setCoordinatorBusy(false);
-					return r;
+					return (await c.finish("Verified")) as FinishRefusal;
 				};
 				expect((await refuse()).endTurn).toBeUndefined();
 				expect((await refuse()).endTurn).toBeUndefined();

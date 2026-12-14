@@ -994,7 +994,7 @@ export class SwarmController implements SwarmSource {
 	 * undelivered, and no turn starts outside the limits.
 	 */
 	private wakeCoordinator(): void {
-		if (this.phase === "stopped" || this.phase === "done") return;
+		if (this.phase === "stopped" || this.phase === "done" || this.stuckEnd) return;
 		if (!this.board.unreadFor("coordinator").length) return;
 		if (this.coordinatorQueued) return;
 		this.coordinatorQueued = true;
@@ -1027,7 +1027,6 @@ export class SwarmController implements SwarmSource {
 		else {
 			this.pump();
 			this.endIfBudgetHeld();
-			void this.checkStuck();
 		}
 		this.emit();
 	}
@@ -1157,6 +1156,8 @@ export class SwarmController implements SwarmSource {
 	wake(id: MemberId): void {
 		const m = this.members.get(id);
 		if (!m?.child || m.child.exited || m.stopping || this.phase === "stopped" || this.phase === "done") return;
+		// A run ending because it cannot go on: its explanation names members, but wakes no one.
+		if (this.stuckEnd) return;
 		if (m.turnActive || m.queued) return;
 		m.queued = true;
 		this.queue.push(id);
@@ -1223,7 +1224,8 @@ export class SwarmController implements SwarmSource {
 
 	/**
 	 * A run is stuck when swarm_finish was refused and then everyone stopped, with no wake pending:
-	 * nobody will act again on their own. Wake whoever can unblock it, with what the finish lacked:
+	 * nobody will act again on their own. The monitor checks on each of its rounds (every 30 s by
+	 * default), which leaves a turn that has just ended time for what follows it. Wake whoever can unblock it, with what the finish lacked:
 	 * the coordinator when members have changed something since the refusal (so it can try again),
 	 * otherwise the members the refusal names. At most STUCK_WAKES wakes in a run, never the same one
 	 * twice with nothing changed in between; after that the run ends as one that cannot go on.
@@ -1241,10 +1243,12 @@ export class SwarmController implements SwarmSource {
 				return id === "coordinator" || Boolean(m?.child && !m.child.exited && !m.stopping);
 			};
 			const named = [...new Set(refused.gaps.flatMap((g) => g.who))].filter(running);
-			const who = progress !== refused.progress || !named.length ? ["coordinator"] : named;
+			const changed = progress !== refused.progress;
+			const who = changed || !named.length ? ["coordinator"] : named;
 			const last = this.stuckWakes.at(-1);
 			const again = last && last.progress === progress && last.who.join() === who.join();
-			const lacked = refused.gaps.map((g) => `- ${g.text}`).join("\n");
+			// The reasons name members; without the @, the post wakes only those it is for.
+			const lacked = refused.gaps.map((g) => `- ${g.text.replace(/@([\w-]+)/g, "$1")}`).join("\n");
 			if (again || this.stuckWakes.length >= STUCK_WAKES) {
 				const woken = this.stuckWakes.map((w) => names(w.who)).join(", then ");
 				await this.endStuck(
@@ -1253,10 +1257,9 @@ export class SwarmController implements SwarmSource {
 				return;
 			}
 			this.stuckWakes.push({ who, progress });
-			const text =
-				who[0] === "coordinator"
-					? `@coordinator every member has stopped since swarm_finish was refused for:\n${lacked}\n\nMembers have posted or changed files since. If the verifier has now signed off on the latest work, call swarm_finish; otherwise @mention who must act. Nothing else will wake anyone.`
-					: `${names(who)} swarm_finish was refused, and every member has stopped, so the run is stuck until you act. It lacked:\n${lacked}\n\nDo what it needs now, then post to @coordinator what you did.`;
+			const text = changed
+				? `@coordinator every member has stopped since swarm_finish was refused for:\n${lacked}\n\nMembers have posted or changed files since. If the verifier has now signed off on the latest work, call swarm_finish; otherwise @mention who must act. Nothing else will wake anyone.`
+				: `${names(who)} swarm_finish was refused, and every member has stopped, so the run is stuck until you act. It lacked:\n${lacked}\n\n${who[0] === "coordinator" ? "@mention the members who must act on it now." : "Do what it needs now, then post what you did and mention the coordinator."}`;
 			this.board.postSync("system", { kind: "system", to: who, text });
 		} finally {
 			this.checkingStuck = false;
@@ -1597,7 +1600,6 @@ export class SwarmController implements SwarmSource {
 				text: "Every member has ended its turn. If the work is done and verified, call swarm_finish now.",
 			});
 		}
-		void this.checkStuck();
 		this.emit();
 	}
 
