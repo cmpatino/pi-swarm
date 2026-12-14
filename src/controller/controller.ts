@@ -156,6 +156,11 @@ export interface RunResults {
 	 * (minutesLeft), or before the work was done (unmet: what the finish check found missing).
 	 */
 	earlyFinish?: { minutesLeft?: number; unmet?: string[]; blocker: string };
+	/**
+	 * Set when the run stopped because it could not go on: why, what a finish still lacked, the
+	 * spend and budget then, and the explanation given to the user and the coordinator.
+	 */
+	cannotGoOn?: { reason: string; missing: string[]; spentUsd: number; budgetUsd?: number; explanation: string };
 	/** Subfolder mode: where members' folders were collected, what was copied, and what was not overwritten. */
 	output?: { dir: string; copied: string[]; skipped: string[]; error?: string };
 	/**
@@ -362,9 +367,10 @@ export class SwarmController implements SwarmSource {
 	/** Refused finishes in a row with the same members' progress (their last post and the team head). */
 	private refusals = { progress: "", count: 0 };
 	/** The coordinator's posts in its current turn since a member last posted. */
-	private coordinatorStreak = { turn: -1, posts: 0 };
+	private coordinatorStreak = { turn: -1, posts: 0, refused: 0 };
 	/** The explanation, once the run has ended because it could not go on (see endStuck). */
 	private stuckEnd: Promise<string> | undefined;
+	private stuckDetails: RunResults["cannotGoOn"];
 	/**
 	 * In a git repository: the commit the verifier's checkout was at when it posted each of its
 	 * results to the coordinator, by post number. A sign-off counts for the commit it was tested on,
@@ -836,6 +842,7 @@ export class SwarmController implements SwarmSource {
 		else if (report && author) this.checkedAt.set(e.seq, headSync(author.cwd));
 		if (author) {
 			this.coordinatorStreak.posts = 0;
+			this.coordinatorStreak.refused = 0;
 			author.lastProgressAt = e.ts;
 			author.lastPost = e.seq;
 			author.lastPostAt = e.ts;
@@ -1100,6 +1107,13 @@ export class SwarmController implements SwarmSource {
 				.filter(Boolean)
 				.join("\n\n");
 			this.board.postSync("system", { kind: "system", to: [], text });
+			this.stuckDetails = {
+				reason: why,
+				missing,
+				spentUsd: Math.round(spent * 1e6) / 1e6,
+				...(cap ? { budgetUsd: cap } : {}),
+				explanation: text,
+			};
 			await this.stop(`Stopped: ${why}.`);
 			this.opts.onNotice?.(text);
 			return text;
@@ -1113,21 +1127,30 @@ export class SwarmController implements SwarmSource {
 	}
 
 	/**
-	 * After each post by the coordinator: when the run cannot go on, end it; when the coordinator has
-	 * posted COORDINATOR_POSTS_PER_TURN times in this turn with no member posting, end its turn.
-	 * Undefined when it may go on.
+	 * After each attempt by the coordinator to post, sent (`failed` undefined) or refused by the
+	 * board's rules (`failed` is why): when the run cannot go on, end it; when the coordinator can
+	 * post no more in this run, or has tried COORDINATOR_POSTS_PER_TURN times in this turn with no
+	 * member posting, end its turn. Undefined when it may go on.
 	 */
-	async afterCoordinatorPost(): Promise<{ note: string; endTurn: true } | undefined> {
+	async afterCoordinatorPost(failed?: string): Promise<{ note: string; endTurn: true } | undefined> {
 		if (this.stuckEnd) return { note: stuckNote(await this.stuckEnd), endTurn: true };
 		const why = this.cannotGoOn();
 		if (why) return { note: stuckNote(await this.endStuck(why)), endTurn: true };
 		if (this.ended) return undefined;
 		if (this.coordinatorStreak.turn !== this.coordinatorTurn)
-			this.coordinatorStreak = { turn: this.coordinatorTurn, posts: 0 };
-		const n = ++this.coordinatorStreak.posts;
+			this.coordinatorStreak = { turn: this.coordinatorTurn, posts: 0, refused: 0 };
+		const streak = this.coordinatorStreak;
+		const n = ++streak.posts;
+		if (failed) streak.refused++;
+		if (failed && this.board.postsLeft("coordinator") === 0)
+			return {
+				note: "You have used all of your posts for this run, so posting again cannot help. Your turn ends here. Members' posts still wake you: call swarm_finish once the verifier has signed off on the latest work.",
+				endTurn: true,
+			};
 		if (n < COORDINATOR_POSTS_PER_TURN) return undefined;
+		const refused = streak.refused ? ` (${streak.refused} of them refused by the board)` : "";
 		return {
-			note: `That is ${n} posts in this turn with no reply from a member: members read them only once your turn ends, and their replies wake you then. Your turn ends here.`,
+			note: `That is ${n} posts in this turn${refused} with no reply from a member: members read them only once your turn ends, and their replies wake you then. Your turn ends here.`,
 			endTurn: true,
 		};
 	}
@@ -1817,6 +1840,7 @@ export class SwarmController implements SwarmSource {
 			...(model.pin ? { pin: model.pin } : {}),
 			outcome,
 			...(summary ? { summary } : {}),
+			...(this.stuckDetails ? { cannotGoOn: this.stuckDetails } : {}),
 			startedAt: new Date(this.startedAt).toISOString(),
 			endedAt: new Date(end).toISOString(),
 			wallMs: end - this.startedAt,

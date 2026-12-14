@@ -112,6 +112,13 @@ export class LocalBoard implements BoardBackend {
 		}
 	}
 
+	/** How many more posts `author` may make in this run under board.maxPosts (Infinity without it). */
+	postsLeft(author: MemberId): number {
+		const { maxPosts } = this.rules;
+		if (!maxPosts) return Number.POSITIVE_INFINITY;
+		return Math.max(0, maxPosts - this.entries.filter((e) => e.from === author && e.kind !== "brief").length);
+	}
+
 	postSync(author: BoardEntry["from"], draft: BoardDraft): BoardEntry {
 		const text = draft.text.trim();
 		if (!text) throw new Error("post_message needs some text");

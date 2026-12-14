@@ -100,10 +100,11 @@ export interface LiveSwarm extends SwarmSource {
 	stopMember(id: MemberId): Promise<string>;
 	post(draft: { to?: string[]; text: string; kind?: "message" | "result"; ref?: number }): BoardEntry;
 	/**
-	 * After a coordinator post: a note for the coordinator and whether its turn ends (it has posted
-	 * many times this turn with no reply, or the run cannot go on and has ended). Undefined to go on.
+	 * After a coordinator post, or an attempt the board refused (`failed`): a note for the coordinator
+	 * and whether its turn ends (it has posted many times this turn with no reply, has no posts left,
+	 * or the run cannot go on and has ended). Undefined to go on.
 	 */
-	afterCoordinatorPost?(): Promise<{ note: string; endTurn: boolean } | undefined>;
+	afterCoordinatorPost?(failed?: string): Promise<{ note: string; endTurn: boolean } | undefined>;
 	read(since: number | undefined, limit?: number): { entries: BoardEntry[]; last: number };
 	postAsUser(text: string): BoardEntry;
 	deliver(id: MemberId): Promise<string>;
@@ -235,6 +236,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// A planning turn started by /swarm <goal>: whether the model called swarm_plan, and whether it
 		// has been reminded once.
 		let planning: { goal: string; called: boolean; nudged: boolean } | undefined;
+		// Set when a swarm tool has ended the coordinator's current turn: why, for the calls refused after it.
+		let turnEnd: string | undefined;
 
 		const source = (): SwarmSource => live ?? fixture;
 		const snapshot = (): SwarmSnapshot | undefined => source().snapshot();
@@ -298,6 +301,14 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			return snap;
 		};
 
+		// A swarm tool ended the coordinator's turn (its post limit, a repeated refusal, a run that cannot
+		// go on). Pi ends a turn only when every result of a tool batch asks to, so from then on every
+		// tool call in this turn is refused and asks too. The swarm tools run one at a time, which makes
+		// their whole batch sequential: the calls after the one that ended the turn are refused at once.
+		pi.on("tool_call", () =>
+			turnEnd ? { block: true, reason: `Not run: your turn is over. ${turnEnd}`, terminate: true } : undefined,
+		);
+
 		pi.on("session_start", (_event, ctx) => {
 			uiCtx = ctx;
 			policy = loadPolicy(ctx.cwd, (m) => ctx.hasUI && ctx.ui.notify(`swarm policy: ${m}`, "warning"));
@@ -311,6 +322,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// The coordinator's own turns count toward the swarm's turn limit, and its cost toward the budget.
 		pi.on("agent_start", (_event, ctx) => {
 			coordinatorActive = true;
+			turnEnd = undefined;
 			turnUsage = ZERO_USAGE;
 			turnBase = sessionUsage(ctx.sessionManager.getEntries());
 			// A run that ended while the coordinator was idle (its time limit, say) takes nothing from
@@ -333,6 +345,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		});
 		pi.on("agent_settled", (event, ctx) => {
 			coordinatorActive = false;
+			turnEnd = undefined;
 			if (planning) {
 				const p = planning;
 				if (p.called || (event as { aborted?: boolean }).aborted) planning = undefined;
@@ -657,15 +670,29 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				kind: Type.Optional(Type.Union([Type.Literal("message"), Type.Literal("result")])),
 				ref: Type.Optional(Type.Number()),
 			}),
+			executionMode: "sequential",
 			async execute(_id, params) {
 				const swarm = needLive();
-				const e = swarm.post(params);
-				const after = await swarm.afterCoordinatorPost?.();
-				if (!after) return { content: text(postedText(e)), details: {} };
+				let said: string;
+				let failed: string | undefined;
+				try {
+					said = postedText(swarm.post(params));
+				} catch (err) {
+					failed = (err as Error).message;
+					said = failed;
+				}
+				// A refused post counts too: retrying cannot go on past the post limit or the budget.
+				const after = await swarm.afterCoordinatorPost?.(failed);
+				if (!after) {
+					if (failed) throw new Error(failed);
+					return { content: text(said), details: {} };
+				}
 				refresh();
+				if (after.endTurn) turnEnd ??= after.note.split("\n")[0];
 				return {
-					content: text(`${postedText(e)}\n\n${after.note}`),
+					content: text(`${said}\n\n${after.note}`),
 					details: {},
+					...(failed ? { isError: true } : {}),
 					...(after.endTurn ? { terminate: true } : {}),
 				};
 			},
@@ -677,6 +704,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			description: "Read swarm board posts after a post number (default: after your last read).",
 			defaultActive: false,
 			parameters: Type.Object({ after: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()) }),
+			executionMode: "sequential",
 			async execute(_id, params) {
 				return { content: text(formatPage(needLive().read(params.after, params.limit))), details: {} };
 			},
@@ -697,9 +725,14 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 					}),
 				),
 			}),
+			executionMode: "sequential",
 			async execute(_id, params) {
 				const r = await needLive().finish(params.summary, params.blocker);
-				if ("refused" in r) return { content: text(r.refused), details: {}, ...(r.endTurn ? { terminate: true } : {}) };
+				if ("refused" in r) {
+					refresh();
+					if (r.endTurn) turnEnd ??= r.refused.split("\n")[0];
+					return { content: text(r.refused), details: {}, ...(r.endTurn ? { terminate: true } : {}) };
+				}
 				refresh();
 				const moved = checkoutWarning(r);
 				if (moved) uiCtx?.ui.notify(moved, "warning");

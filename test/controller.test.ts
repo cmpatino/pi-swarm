@@ -1534,6 +1534,14 @@ describe("SwarmController with real Pi children", () => {
 				expect(c.snapshot().phase).toBe("stopped");
 				expect(results(c)).toMatchObject({ outcome: "stopped" });
 				expect(results(c).summary).toMatch(/^Stopped: the budget is spent/);
+				// results.json keeps the whole explanation, and what was missing, for later.
+				expect(results(c).cannotGoOn).toEqual({
+					reason: expect.stringMatching(/^the budget is spent/),
+					missing: [expect.stringContaining(`@verifier has not signed off on the last commit of \`${c.branch}\``)],
+					spentUsd: expect.any(Number),
+					budgetUsd: 1,
+					explanation: note.split("\n\nTell the user")[0],
+				});
 				// The user is told directly, and the board says the same.
 				expect(notices.at(-1)).toBe(note.split("\n\nTell the user")[0]);
 				expect(c.board.entries.some((e) => e.from === "system" && e.text.startsWith("The swarm stopped"))).toBe(true);
@@ -1648,6 +1656,12 @@ describe("SwarmController with real Pi children", () => {
 				c.setCoordinatorBusy(false);
 				c.setCoordinatorBusy(true);
 				expect(await post("one more")).toBeUndefined();
+				// Posts the board refused count too, and the note says so.
+				for (let i = 2; i < COORDINATOR_POSTS_PER_TURN; i++)
+					expect(await c.afterCoordinatorPost("Post not sent: wait 3s")).toBeUndefined();
+				expect((await c.afterCoordinatorPost("Post not sent: wait 3s"))?.note).toContain(
+					`That is ${COORDINATOR_POSTS_PER_TURN} posts in this turn (${COORDINATOR_POSTS_PER_TURN - 1} of them refused by the board)`,
+				);
 			} finally {
 				hook = undefined;
 				await c.stop();

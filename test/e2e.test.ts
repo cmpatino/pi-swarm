@@ -229,8 +229,15 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 });
 
 // The loop from a real run: swarm_finish is refused (no sign-off), and the coordinator, mid-turn,
-// posts to the verifier on every step. The verifier cannot answer while the coordinator holds the
-// only turn, so without a limit the turn never ends.
+// keeps calling tools. The verifier cannot answer while the coordinator holds the only turn, so
+// unless the coordinator's turn ends, it never does. Each shape is what the coordinator sends in
+// every reply after the first refused swarm_finish.
+const POST = { tool: "post_message", args: { text: "@verifier please sign off now" } };
+const READ = { tool: "read_board" };
+const FINISH = { tool: "swarm_finish", args: { summary: "Done." } };
+type Shape = { batch: { tool: string; args?: Record<string, unknown> }[] };
+let shape: Shape = { batch: [POST] };
+
 const loopScript: Script = (r) => {
 	if (r.member === "coordinator") {
 		if (r.lastUser.includes("Plan a swarm")) {
@@ -248,8 +255,8 @@ const loopScript: Script = (r) => {
 				};
 			return { text: "The swarm is running." };
 		}
-		if (r.step === 0) return { tool: "swarm_finish", args: { summary: "Done." } };
-		return { tool: "post_message", args: { text: "@verifier please sign off now" } };
+		if (r.round === 0) return FINISH;
+		return shape;
 	}
 	if (r.step === 0) return { tool: "read_board" };
 	const seen = JSON.stringify(r.messages);
@@ -270,85 +277,135 @@ const loopScript: Script = (r) => {
 	return { tool: "swarm_wait" };
 };
 
-describe("a coordinator that keeps posting in real Pi", () => {
-	it("has its turn ended after the post limit instead of looping", async () => {
-		const stub = new StubModel(loopScript);
-		const url = await stub.start();
-		const home = mkdtempSync(join(tmpdir(), "swarm-e2e-home-"));
-		const cwd = mkdtempSync(join(tmpdir(), "swarm-e2e-repo-"));
-		const g = (...a: string[]) => execFileSync("git", a, { cwd, stdio: "pipe" });
-		g("init", "-q", "-b", "main");
-		g("config", "user.email", "t@example.com");
-		g("config", "user.name", "t");
-		writeFileSync(join(cwd, "README.md"), "hi\n");
-		g("add", ".");
-		g("commit", "-qm", "init");
-		mkdirSync(join(cwd, ".pi"), { recursive: true });
-		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
-		const child = spawn(
-			process.execPath,
-			[
-				CLI,
-				"--mode",
-				"rpc",
-				"--no-session",
-				"--no-extensions",
-				"-e",
-				resolve("src/index.ts"),
-				"--provider",
-				"huggingface",
-				"--model",
-				"Qwen/Qwen3.8-27B:wafer",
-			],
-			{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(home, url) }, stdio: ["pipe", "pipe", "pipe"] },
-		);
-		let settled = 0;
-		let stderr = "";
-		child.stderr.on("data", (d) => {
-			stderr += d;
-		});
-		let buf = "";
-		child.stdout.on("data", (d) => {
-			buf += d;
-			for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
-				const line = buf.slice(0, i);
-				buf = buf.slice(i + 1);
-				let rec: { type?: string; method?: string; id?: string; options?: string[] };
-				try {
-					rec = JSON.parse(line);
-				} catch {
-					continue;
-				}
-				if (rec.type === "agent_settled") settled++;
-				if (rec.type === "extension_ui_request" && rec.method === "select")
-					child.stdin.write(
-						`${JSON.stringify({ type: "extension_ui_response", id: rec.id, value: rec.options?.[0] })}\n`,
-					);
+/**
+ * Run the loop with `shape` and the project's swarm settings; returns the coordinator's requests in
+ * the turn the verifier's post woke, once its turn has ended (or throws if it never does).
+ */
+async function loop(s: Shape, settings: Record<string, unknown>) {
+	shape = s;
+	const stub = new StubModel(loopScript);
+	const url = await stub.start();
+	const home = mkdtempSync(join(tmpdir(), "swarm-e2e-home-"));
+	const cwd = mkdtempSync(join(tmpdir(), "swarm-e2e-repo-"));
+	const g = (...a: string[]) => execFileSync("git", a, { cwd, stdio: "pipe" });
+	g("init", "-q", "-b", "main");
+	g("config", "user.email", "t@example.com");
+	g("config", "user.name", "t");
+	writeFileSync(join(cwd, "README.md"), "hi\n");
+	g("add", ".");
+	g("commit", "-qm", "init");
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1, ...settings }));
+	const child = spawn(
+		process.execPath,
+		[
+			CLI,
+			"--mode",
+			"rpc",
+			"--no-session",
+			"--no-extensions",
+			"-e",
+			resolve("src/index.ts"),
+			"--provider",
+			"huggingface",
+			"--model",
+			"Qwen/Qwen3.8-27B:wafer",
+		],
+		{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(home, url) }, stdio: ["pipe", "pipe", "pipe"] },
+	);
+	let settled = 0;
+	let stderr = "";
+	const results: { toolName?: string; text: string }[] = [];
+	child.stderr.on("data", (d) => {
+		stderr += d;
+	});
+	let buf = "";
+	child.stdout.on("data", (d) => {
+		buf += d;
+		for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+			const line = buf.slice(0, i);
+			buf = buf.slice(i + 1);
+			let rec: {
+				type?: string;
+				method?: string;
+				id?: string;
+				options?: string[];
+				toolName?: string;
+				result?: { content?: { text?: string }[] };
+			};
+			try {
+				rec = JSON.parse(line);
+			} catch {
+				continue;
 			}
-		});
-		const coordinator = () => stub.requests.filter((q) => q.member === "coordinator");
-		try {
-			child.stdin.write(`${JSON.stringify({ id: "1", type: "prompt", message: "/swarm Add reader.py" })}\n`);
-			// The planning turn, then the turn the verifier's post wakes.
-			const end = Date.now() + 90_000;
-			while (settled < 2) {
-				if (Date.now() > end || child.exitCode !== null || coordinator().length > 40)
-					throw new Error(
-						`the coordinator's turn did not end (${settled} settled, ${coordinator().length} coordinator requests); stderr ${stderr.slice(-1500)}`,
-					);
-				await new Promise((r) => setTimeout(r, 200));
-			}
-			await new Promise((r) => setTimeout(r, 1500));
-			const turn = coordinator().filter((q) => q.lastUser.includes("Board posts for you"));
-			// One refused swarm_finish, then the posts up to the limit; the last one ended the turn.
-			expect(turn).toHaveLength(1 + COORDINATOR_POSTS_PER_TURN);
-			expect(JSON.stringify(turn[1]?.messages.at(-1))).toContain("swarm_finish refused");
-			expect(JSON.stringify(turn.at(-1)?.messages.at(-1))).toContain("Posted #");
-			expect(settled).toBe(2);
-		} finally {
-			child.stdin.end();
-			child.kill("SIGTERM");
-			await stub.stop();
+			if (rec.type === "agent_settled") settled++;
+			if (rec.type === "tool_execution_end")
+				results.push({ toolName: rec.toolName, text: rec.result?.content?.[0]?.text ?? "" });
+			if (rec.type === "extension_ui_request" && rec.method === "select")
+				child.stdin.write(
+					`${JSON.stringify({ type: "extension_ui_response", id: rec.id, value: rec.options?.[0] })}\n`,
+				);
 		}
+	});
+	const coordinator = () => stub.requests.filter((q) => q.member === "coordinator");
+	try {
+		child.stdin.write(`${JSON.stringify({ id: "1", type: "prompt", message: "/swarm Add reader.py" })}\n`);
+		// The planning turn, then the turn the verifier's post wakes.
+		const end = Date.now() + 90_000;
+		while (settled < 2) {
+			if (Date.now() > end || child.exitCode !== null || coordinator().length > 40)
+				throw new Error(
+					`the coordinator's turn did not end (${settled} settled, ${coordinator().length} coordinator requests); stderr ${stderr.slice(-1500)}`,
+				);
+			await new Promise((r) => setTimeout(r, 200));
+		}
+		await new Promise((r) => setTimeout(r, 1500));
+		return { turn: coordinator().filter((q) => q.lastUser.includes("Board posts for you")), settled, results };
+	} finally {
+		child.stdin.end();
+		child.kill("SIGTERM");
+		await stub.stop();
+	}
+}
+
+describe("a coordinator that keeps calling tools in real Pi", () => {
+	const ended = (results: { text: string }[]) =>
+		results.filter((r) => r.text.startsWith("Not run: your turn is over."));
+
+	it("has its turn ended at the post limit, alone or in a batch with other tools", async () => {
+		// One post per reply: the capped post ends the turn by itself.
+		const alone = await loop({ batch: [POST] }, {});
+		expect(alone.turn).toHaveLength(1 + COORDINATOR_POSTS_PER_TURN);
+		expect(JSON.stringify(alone.turn[1]?.messages.at(-1))).toContain("swarm_finish refused");
+		expect(alone.settled).toBe(2);
+		// Post, then read: the read after the capped post is refused in the same batch.
+		const postRead = await loop({ batch: [POST, READ] }, {});
+		expect(postRead.turn).toHaveLength(1 + COORDINATOR_POSTS_PER_TURN);
+		expect(ended(postRead.results)).toHaveLength(1);
+		expect(postRead.settled).toBe(2);
+		// Read, then post: the read ran before the capped post, so one more reply is refused whole.
+		const readPost = await loop({ batch: [READ, POST] }, {});
+		expect(readPost.turn).toHaveLength(2 + COORDINATOR_POSTS_PER_TURN);
+		expect(ended(readPost.results)).toHaveLength(2);
+		expect(readPost.settled).toBe(2);
+	}, 300_000);
+
+	it("has its turn ended by a repeated refused swarm_finish in a batch", async () => {
+		const r = await loop({ batch: [FINISH, READ] }, {});
+		// The first refusal, then the same refusal again: its turn ends, and the read with it.
+		expect(r.turn).toHaveLength(2);
+		expect(r.results.some((x) => x.text.includes("refused again, and nothing has changed"))).toBe(true);
+		expect(ended(r.results)).toHaveLength(1);
+		expect(r.settled).toBe(2);
+	}, 120_000);
+
+	it("has its turn ended once the board refuses its posts for good (board.maxPosts)", async () => {
+		const r = await loop({ batch: [POST, READ] }, { board: { maxPosts: 3 } });
+		// Three posts are sent; the fourth is refused, and with no posts left the turn ends.
+		expect(r.turn).toHaveLength(1 + 4);
+		const refused = r.results.filter((x) => x.text.startsWith("Post not sent: you have used all 3"));
+		expect(refused).toHaveLength(1);
+		expect(refused[0]?.text).toContain("You have used all of your posts for this run");
+		expect(r.settled).toBe(2);
 	}, 120_000);
 });
