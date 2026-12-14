@@ -1,6 +1,6 @@
 // End-to-end tests of the controller with real Pi children and a scripted stub model.
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -1590,17 +1590,37 @@ describe("SwarmController with real Pi children", () => {
 				expect(await refusal()).toContain(
 					"@verifier did not check the workers' files as they are: count.py (@worker-1's) is not the same in its folder.",
 				);
-				// It copies the files as they are, but writes a file after its last command ran.
-				const after = await verify([
-					{ tool: "bash", args: { command: "rm -f count.py && cp -r ../worker-1/. . && cp -r ../worker-2/. ." } },
+				// Review of #26: it runs the checks, then copies the workers' files in, in one command. They were
+				// not there when the checks ran, so the sign-off does not count, though its folder now matches.
+				const copiedAfter = await verify([
+					{
+						tool: "bash",
+						args: { command: "rm -f count.py; cat count.py; cp -r ../worker-1/. . && cp -r ../worker-2/. ." },
+					},
+				]);
+				expect(copiedAfter).toContain(
+					"This sign-off does not count: the workers' files were not all in your folder, unchanged, both before your last command started and after it ended",
+				);
+				expect(await refusal()).toContain("were not all in its folder, unchanged, both before its last command started");
+				// Its last command ran on the workers' files as they are: the sign-off counts, and notes it writes
+				// afterwards in its own folder do not change that.
+				const ok = await verify([
+					{ tool: "bash", args: { command: "cat count.py test_count.py" } },
 					{ tool: "write", args: { path: "notes.txt", content: "all good\n" } },
 				]);
-				expect(after).toContain("Your folder changed after your last command ran");
-				expect(await refusal()).toContain("its folder changed after its last command ran");
-				// Its last command ran on the workers' files as they are: the sign-off counts.
-				const ok = await verify([{ tool: "bash", args: { command: "cat count.py test_count.py" } }]);
 				expect(ok).not.toContain("does not count");
-				expect(ok).not.toContain("Your folder changed");
+				expect(await c.finishCheck(0)).toEqual([]);
+				// Making a file executable changes it: a script that runs or not is not the same file.
+				chmodSync(join(folder("worker-1"), "count.py"), 0o755);
+				expect(await refusal()).toContain("Files in the workers' folders changed after @verifier's sign-off");
+				// A copy over its own keeps its own mode (0644): not worker-1's file.
+				const mode = await verify([{ tool: "bash", args: { command: "cp ../worker-1/count.py . && cat count.py" } }]);
+				expect(mode).toContain("count.py (@worker-1's) is not the same in its folder");
+				const exec = await verify([
+					{ tool: "bash", args: { command: "chmod +x count.py" } },
+					{ tool: "bash", args: { command: "./count.py; cat test_count.py" } },
+				]);
+				expect(exec).not.toContain("does not count");
 				// Running the code again writes caches in the workers' folders: that changes nothing.
 				writeFileSync(join(folder("worker-1"), "__pycache__", "count.cpython-312.pyc"), "y");
 				expect(((await c.finish("Done")) as RunResults).outcome).toBe("done");
@@ -1613,14 +1633,19 @@ describe("SwarmController with real Pi children", () => {
 		describe("a run where everyone stopped after a refused swarm_finish", () => {
 			const results = (c: SwarmController) => JSON.parse(readFileSync(join(c.board.dir, "results.json"), "utf8"));
 			/** nogit trials 1 and 4: the finish was refused, then every member was parked. */
-			async function stuckRun(verifierOnWake: (r: Parameters<Script>[0]) => ReturnType<Script> | undefined) {
+			async function stuckRun(
+				verifierOnWake: (r: Parameters<Script>[0]) => ReturnType<Script> | undefined,
+				policy: Partial<SwarmPolicy> = {},
+				clock?: () => number,
+			) {
 				const cwd = mkdtempSync(join(tmpdir(), "swarm-norepo-"));
 				const notices: string[] = [];
 				const mentions: BoardEntry[] = [];
-				const c = controller(cwd, {}, mentions, undefined, undefined, {
+				const c = controller(cwd, policy, mentions, undefined, undefined, {
 					finishGraceMs: 300,
 					plan: folderTeam(),
 					onNotice: (m) => notices.push(m),
+					...(clock ? { clock } : {}),
 				});
 				hook = (r) => {
 					if (r.member === "verifier" && JSON.stringify(r.messages).includes("the run is stuck until you act")) {
@@ -1675,6 +1700,32 @@ describe("SwarmController with real Pi children", () => {
 					expect(notices.at(-1)).toContain("Still missing for a finish:\n- @verifier's sign-off");
 					expect(results(c).cannotGoOn.reason).toBe(why);
 					expect(results(c).outcome).toBe("stopped");
+				} finally {
+					hook = undefined;
+					await c.stop();
+				}
+			}, 90_000);
+
+			it("with keepGoing, recovers the refusal rather than nudging the coordinator to keep going", async () => {
+				// Review of #26: the keep-going nudge ran first each round and kept the coordinator busy, so
+				// recovery never ran. Each monitor round here is a minute later, long enough for a nudge.
+				let skew = 0;
+				const { c, notices } = await stuckRun(() => undefined, { keepGoing: true }, () => Date.now() + skew);
+				try {
+					await monitored(
+						c,
+						() => {
+							skew += 61_000;
+							return c.snapshot().phase === "stopped";
+						},
+						"the run to stop",
+					);
+					const nudges = c.board.entries.filter(
+						(e) => e.from === "system" && e.to.includes("coordinator") && e.text.startsWith("There is still time left"),
+					);
+					expect(nudges).toEqual([]);
+					expect(c.board.entries.some((e) => e.from === "system" && e.to.includes("verifier"))).toBe(true);
+					expect(notices.at(-1)).toContain("waking @verifier with the reason changed nothing");
 				} finally {
 					hook = undefined;
 					await c.stop();

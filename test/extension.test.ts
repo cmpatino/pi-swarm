@@ -93,7 +93,11 @@ function fakeFactory(
 				log.push(`post ${d.text}`);
 				return e;
 			},
-			read: () => ({ entries: posts, last: posts.length }),
+			// Like the board: posts after `after` (all of them by default), at most `limit`.
+			read: (after = 0, limit?: number) => {
+				const entries = posts.filter((e) => e.seq > after).slice(0, limit);
+				return { entries, last: entries.at(-1)?.seq ?? after };
+			},
 			postAsUser: (t) => swarm.post({ text: t }),
 			deliver: async (id) => `Delivered to @${id}`,
 			nudge: (id) => `Nudged @${id}`,
@@ -685,21 +689,75 @@ describe("a coordinator waiting for members", () => {
 		f.handlers.get("agent_settled")?.({}, f.ctx);
 		f.handlers.get("agent_start")?.({}, f.ctx);
 		await f.tool("post_message", { text: "@worker-1 status?" });
-		for (let i = 0; i < 5; i++) {
-			const r = (await f.tool("read_board", {})) as Result;
-			expect(r.terminate).toBeUndefined();
-			expect(r.content[0]?.text).not.toContain("Do not poll");
-		}
+		const fresh = (await f.tool("read_board", {})) as Result;
+		expect(fresh.terminate).toBeUndefined();
+		expect(fresh.content[0]?.text).not.toContain("Do not poll");
 		// The third sleep ends the turn too.
 		expect(call("sleep 5")?.terminate).toBeUndefined();
 		expect(call("while true; do sleep 2; done")?.terminate).toBeUndefined();
 		expect(call("sleep 0.5")).toMatchObject({ block: true, terminate: true });
 	});
 
-	it("tells sleeps from other commands", () => {
-		for (const c of ["sleep 30", "sleep 0.5", "cd x && sleep 2", "while :; do sleep 5; done", "(sleep 1)"])
+	it("tells sleeps from other commands by the commands bash runs, not the text", () => {
+		for (const c of [
+			"sleep 30",
+			"sleep 0.5",
+			"cd x && sleep 2",
+			"while :; do sleep 5; done",
+			"(sleep 1)",
+			// An absolute path, a variable or a quoted duration, a wrapper, a substitution, a pipe.
+			"/bin/sleep 30",
+			"/usr/bin/sleep 1",
+			'sleep "$DELAY"',
+			"sleep $((N * 2))",
+			"D=3 sleep $D",
+			"timeout=5; command sleep 2",
+			"echo $(sleep 2)",
+			"git log | sleep 1",
+			"if true; then sleep 1; fi",
+		])
 			expect(isSleep(c), c).toBe(true);
-		for (const c of ["sleepy 3", "git log", "echo asleep 3", "python3 sleep.py"]) expect(isSleep(c), c).toBe(false);
+		for (const c of [
+			"sleepy 3",
+			"git log",
+			"echo asleep 3",
+			"python3 sleep.py",
+			// The word sleep as data: quoted, an argument, a comment, a here-document.
+			"printf 'example: sleep 30\\n'",
+			"rg ' sleep 30' src",
+			'grep -rn "sleep 5" .',
+			"echo sleep 30",
+			"git log # then sleep 30",
+			"cat <<EOF\nsleep 30\nEOF",
+		])
+			expect(isSleep(c), c).toBe(false);
+	});
+
+	it("counts posts it has not read before, not a page's size: the same page again is a wait", async () => {
+		// Review of #26: read_board({after: 0}) returns the same page every time, and never counted.
+		const f = fakePi();
+		await f.swarmPlan();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		for (const t of ["one", "two", "three"]) await f.tool("post_message", { text: t });
+		// Paging through history, one post at a time, is progress: each page has a post not read before.
+		for (const after of [0, 1, 2]) {
+			const r = (await f.tool("read_board", { after, limit: 1 })) as Result;
+			expect(r.terminate, `after ${after}`).toBeUndefined();
+			expect(r.content[0]?.text).not.toContain("Do not poll");
+		}
+		// The whole board again: nothing it has not read. Two waits, then the third ends the turn.
+		const again = (await f.tool("read_board", { after: 0 })) as Result;
+		expect(again.content[0]?.text).toMatch(/^Posts #1–#3 again: you have read all of them before\. Do not poll/);
+		expect(again.terminate).toBeUndefined();
+		expect(((await f.tool("read_board", { after: 0 })) as Result).terminate).toBeUndefined();
+		const third = (await f.tool("read_board", { after: 0 })) as Result;
+		expect(third.terminate).toBe(true);
+		expect(third.content[0]?.text).toContain("That is 3 waits in this turn with nothing new");
+		// A new post makes the next page progress again, in a new turn.
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		await f.tool("post_message", { text: "four" });
+		expect(((await f.tool("read_board", { after: 0 })) as Result).content[0]?.text).not.toContain("Do not poll");
 	});
 
 	it("leaves bash sleeps alone when no swarm runs", async () => {
