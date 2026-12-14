@@ -1634,6 +1634,13 @@ describe("SwarmController with real Pi children", () => {
 					{ tool: "bash", args: { command: "./count.py; cat test_count.py" } },
 				]);
 				expect(exec).not.toContain("does not count");
+				expect(await c.finishCheck(0)).toEqual([]);
+				// Taking only the owner's execute bit away (0655: the owner gets EACCES) changes the file too.
+				chmodSync(join(folder("worker-1"), "count.py"), 0o655);
+				expect((await c.finishCheck(0)).join("\n")).toContain(
+					"Files in the workers' folders changed after @verifier's sign-off",
+				);
+				chmodSync(join(folder("worker-1"), "count.py"), 0o755);
 				// Running the code again writes caches in the workers' folders: that changes nothing.
 				writeFileSync(join(folder("worker-1"), "__pycache__", "count.cpython-312.pyc"), "y");
 				expect(((await c.finish("Done")) as RunResults).outcome).toBe("done");

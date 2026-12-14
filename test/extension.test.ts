@@ -715,6 +715,15 @@ describe("a coordinator waiting for members", () => {
 			"echo $(sleep 2)",
 			"git log | sleep 1",
 			"if true; then sleep 1; fi",
+			// Wrappers, with their options skipped.
+			"command -- sleep 30",
+			"command -p sleep 30",
+			"env -i sleep 30",
+			"env -u HOME A=1 sleep 30",
+			"/usr/bin/env -- sleep 30",
+			"time -p sleep 30",
+			"exec -a waiter sleep 30",
+			"nohup -- sleep 30",
 		])
 			expect(isSleep(c), c).toBe(true);
 		for (const c of [
@@ -729,35 +738,70 @@ describe("a coordinator waiting for members", () => {
 			"echo sleep 30",
 			"git log # then sleep 30",
 			"cat <<EOF\nsleep 30\nEOF",
+			// A wrapper's option value is not the command.
+			"exec -a sleep true",
+			"env -u sleep true",
 		])
 			expect(isSleep(c), c).toBe(false);
 	});
 
-	it("counts posts it has not read before, not a page's size: the same page again is a wait", async () => {
-		// Review of #26: read_board({after: 0}) returns the same page every time, and never counted.
+	it("returns every page whole, and counts reading the same position again with nothing newer as a wait", async () => {
+		// Review of #26: read_board({after: 0}) returned the same page every time, and never counted.
 		const f = fakePi();
 		await f.swarmPlan();
 		f.handlers.get("agent_start")?.({}, f.ctx);
 		for (const t of ["one", "two", "three"]) await f.tool("post_message", { text: t });
-		// Paging through history, one post at a time, is progress: each page has a post not read before.
-		for (const after of [0, 1, 2]) {
-			const r = (await f.tool("read_board", { after, limit: 1 })) as Result;
-			expect(r.terminate, `after ${after}`).toBeUndefined();
-			expect(r.content[0]?.text).not.toContain("Do not poll");
+		const page = async (params: { after?: number; limit?: number }) => {
+			const r = (await f.tool("read_board", params)) as Result;
+			return { text: r.content[0]?.text ?? "", terminate: r.terminate };
+		};
+		// Paging through history, one post at a time, moves forward: not a wait.
+		for (const [after, post] of [
+			[0, "one"],
+			[1, "two"],
+			[2, "three"],
+		] as const) {
+			const r = await page({ after, limit: 1 });
+			expect(r.text, `after ${after}`).toContain(post);
+			expect(r.text).not.toContain("Do not poll");
 		}
-		// The whole board again: nothing it has not read. Two waits, then the third ends the turn.
-		const again = (await f.tool("read_board", { after: 0 })) as Result;
-		expect(again.content[0]?.text).toMatch(/^Posts #1–#3 again: you have read all of them before\. Do not poll/);
+		// The whole board, then the same page again with nothing newer: the posts, and a wait.
+		expect((await page({ after: 0 })).text).not.toContain("Do not poll");
+		const again = await page({ after: 0 });
+		expect(again.text).toContain("three");
+		expect(again.text).toContain("You read this same page earlier in this turn, and nothing has been posted since.");
+		expect(again.text).toContain("Do not poll");
 		expect(again.terminate).toBeUndefined();
-		expect(((await f.tool("read_board", { after: 0 })) as Result).terminate).toBeUndefined();
-		const third = (await f.tool("read_board", { after: 0 })) as Result;
-		expect(third.terminate).toBe(true);
-		expect(third.content[0]?.text).toContain("That is 3 waits in this turn with nothing new");
-		// A new post makes the next page progress again, in a new turn.
-		f.handlers.get("agent_settled")?.({}, f.ctx);
-		f.handlers.get("agent_start")?.({}, f.ctx);
+		// A new post moves that position forward: not a wait.
 		await f.tool("post_message", { text: "four" });
-		expect(((await f.tool("read_board", { after: 0 })) as Result).content[0]?.text).not.toContain("Do not poll");
+		expect((await page({ after: 0 })).text).not.toContain("Do not poll");
+		// Two more polls: the third wait ends the turn, still with the page's posts.
+		expect((await page({ after: 0 })).terminate).toBeUndefined();
+		const third = await page({ after: 0 });
+		expect(third.terminate).toBe(true);
+		expect(third.text).toContain("four");
+		expect(third.text).toContain("That is 3 waits in this turn with nothing new");
+	});
+
+	it("pages through history it has read before, in a later turn, with each page's posts", async () => {
+		const f = fakePi();
+		await f.swarmPlan();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		for (const t of ["one", "two", "three"]) await f.tool("post_message", { text: t });
+		for (const after of [0, 1, 2]) await f.tool("read_board", { after, limit: 1 });
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		// A later turn reads the same history again, page by page: each comes back whole, none is a wait.
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		for (const [after, post] of [
+			[0, "one"],
+			[1, "two"],
+			[2, "three"],
+		] as const) {
+			const r = (await f.tool("read_board", { after, limit: 1 })) as Result;
+			expect(r.content[0]?.text, `after ${after}`).toContain(post);
+			expect(r.content[0]?.text).not.toContain("Do not poll");
+			expect(r.terminate).toBeUndefined();
+		}
 	});
 
 	it("leaves bash sleeps alone when no swarm runs", async () => {

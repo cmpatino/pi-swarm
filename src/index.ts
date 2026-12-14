@@ -226,22 +226,19 @@ const TURN_OVER = "Not run: your turn is over.";
 export const COORDINATOR_WAITS_PER_TURN = 3;
 
 /** Words before a command that leave it the command bash runs: keywords, wrappers, assignments. */
-const BEFORE_COMMAND = new Set([
-	"do",
-	"then",
-	"else",
-	"elif",
-	"if",
-	"while",
-	"until",
-	"!",
-	"{",
-	"time",
-	"command",
-	"exec",
-	"nohup",
-	"env",
-]);
+const BEFORE_COMMAND = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{"]);
+
+/**
+ * Commands that run the command after them, and their options that take a value (`env -u NAME`,
+ * `exec -a NAME`, `time -o FILE`): skipped, with their options, to find the command run.
+ */
+const WRAPPERS: Record<string, Set<string>> = {
+	command: new Set(),
+	exec: new Set(["-a"]),
+	nohup: new Set(),
+	time: new Set(["-f", "-o", "--format", "--output"]),
+	env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+};
 
 /**
  * Whether a bash command runs `sleep` (`sleep 30`, `/bin/sleep "$DELAY"`, a loop with a sleep in it),
@@ -255,8 +252,23 @@ export function isSleep(command: string): boolean {
 		return false;
 	}
 	return commands.some(({ words }) => {
-		const i = words.findIndex((w) => !BEFORE_COMMAND.has(w.text) && !/^[A-Za-z_]\w*=/.test(w.text));
-		return i >= 0 && basename(words[i]!.text) === "sleep";
+		let wrapper: Set<string> | undefined;
+		for (let i = 0; i < words.length; i++) {
+			const w = words[i]!.text;
+			if (BEFORE_COMMAND.has(w) || /^[A-Za-z_]\w*=/.test(w)) continue;
+			if (wrapper && w.startsWith("-")) {
+				// An option of the wrapper; `--` ends them. One that takes a value skips that too.
+				if (wrapper.has(w)) i++;
+				continue;
+			}
+			const name = basename(w);
+			if (WRAPPERS[name]) {
+				wrapper = WRAPPERS[name];
+				continue;
+			}
+			return name === "sleep";
+		}
+		return false;
 	});
 }
 
@@ -288,8 +300,9 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		let repliesSinceTurnEnd = 0;
 		// Waits for members' posts in the coordinator's current turn (see COORDINATOR_WAITS_PER_TURN).
 		let waits = 0;
-		// Posts read_board has shown the coordinator in this run: a page of these again is not progress.
-		const shown = new Set<number>();
+		// The pages read_board returned in this turn, by position asked for (after, limit), with the last
+		// post each held: the same position again with no newer post is a poll, not progress.
+		const pagesThisTurn = new Map<string, number>();
 		/**
 		 * Count one wait in the coordinator's turn. At the limit, its turn ends here (the same latch as
 		 * the post limit's) and the note says why; below it, the note says to end the turn instead.
@@ -437,6 +450,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			turnEnd = undefined;
 			repliesSinceTurnEnd = 0;
 			waits = 0;
+			pagesThisTurn.clear();
 			turnUsage = ZERO_USAGE;
 			turnBase = sessionUsage(ctx.sessionManager.getEntries());
 			// A run that ended while the coordinator was idle (its time limit, say) takes nothing from
@@ -657,7 +671,6 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			});
 			fixture.clear();
 			live = swarm;
-			shown.clear();
 			swarm.subscribe(refresh);
 			// Reserve the coordinator's slot before members start, and charge the planning turn so far.
 			usageTarget = swarm;
@@ -833,15 +846,19 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			executionMode: "sequential",
 			async execute(_id, params) {
 				const page = needLive().read(params.after, params.limit);
-				const fresh = page.entries.filter((e) => !shown.has(e.seq));
-				for (const e of page.entries) shown.add(e.seq);
-				// A page with posts it has not read is progress, a page of older history included.
-				if (fresh.length) return { content: text(formatPage(page)), details: {} };
-				// Nothing new, or only posts it has read already: a wait. The last one in a turn ends it.
-				const again = page.entries.length
-					? `Posts #${page.entries[0]!.seq}–#${page.entries.at(-1)!.seq} again: you have read all of them before.`
-					: formatPage(page);
-				const w = waited(again);
+				// Every page is returned whole. It is a wait when it is empty, or when this turn already read
+				// the same position and nothing newer has been posted since: polling. Paging through
+				// history, read before or not, moves forward and is not. The last wait in a turn ends it.
+				const at = `${params.after ?? "next"}:${params.limit ?? ""}`;
+				const last = page.entries.at(-1)?.seq ?? 0;
+				const polled = pagesThisTurn.has(at) && pagesThisTurn.get(at)! >= last;
+				pagesThisTurn.set(at, last);
+				if (page.entries.length && !polled) return { content: text(formatPage(page)), details: {} };
+				const w = waited(
+					page.entries.length
+						? `${formatPage(page)}\n\nYou read this same page earlier in this turn, and nothing has been posted since.`
+						: formatPage(page),
+				);
 				return { content: text(w.note), details: {}, ...(w.endTurn ? { terminate: true } : {}) };
 			},
 		});

@@ -106,12 +106,21 @@ describe("collecting member folders", () => {
 		chmodSync(join(other, "run.sh"), 0o755);
 		// The same bytes, one executable: not the same file.
 		expect(folderFiles(from).get("run.sh")).not.toBe(folderFiles(other).get("run.sh"));
-		expect(folderFiles(other).get("run.sh")).toMatch(/\+x$/);
+		expect(folderFiles(other).get("run.sh")).toMatch(/\+x111$/);
+		// Executable by group and others but not its owner (0655): not the same as 0755 either.
+		chmodSync(join(from, "run.sh"), 0o655);
+		expect(folderFiles(from).get("run.sh")).toMatch(/\+x011$/);
+		expect(folderFiles(from).get("run.sh")).not.toBe(folderFiles(other).get("run.sh"));
+		chmodSync(join(from, "run.sh"), 0o644);
 		// A chmod changes the folder's state; read and write bits alone do not matter.
 		const before = folderState([from]);
 		chmodSync(join(from, "run.sh"), 0o600);
 		expect(folderState([from])).toBe(before);
 		chmodSync(join(from, "run.sh"), 0o755);
-		expect(folderState([from])).not.toBe(before);
+		const exec = folderState([from]);
+		expect(exec).not.toBe(before);
+		// A chmod that takes the owner's execute bit away (after a sign-off, say) changes it too.
+		chmodSync(join(from, "run.sh"), 0o655);
+		expect(folderState([from])).not.toBe(exec);
 	});
 });

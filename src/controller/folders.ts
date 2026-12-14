@@ -37,7 +37,8 @@ export function hasFiles(dir: string): boolean {
 
 /**
  * Every file under `dir`, by its path relative to `dir` (with `/`), with its fingerprint: a hash of
- * its content, and `+x` when it is executable (a script that runs or not is not the same file).
+ * its content, and its execute bits (`+x111`, `+x011`, …) when any is set: a script that runs or not
+ * is not the same file, and nor is one only some can run.
  * Generated files (caches, dependencies) are left out.
  */
 export function folderFiles(dir: string): Map<string, string> {
@@ -50,7 +51,8 @@ export function folderFiles(dir: string): Map<string, string> {
 			const r = rel ? `${rel}/${e.name}` : e.name;
 			if (e.isDirectory()) walk(path, r);
 			else if (e.isFile()) {
-				const exec = (statSync(path).mode & 0o111) !== 0 ? "+x" : "";
+				const x = statSync(path).mode & 0o111;
+				const exec = x ? `+x${x.toString(8).padStart(3, "0")}` : "";
 				out.set(r, createHash("sha256").update(readFileSync(path)).digest("hex") + exec);
 			}
 		}
