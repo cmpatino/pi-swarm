@@ -252,18 +252,21 @@ export function isSleep(command: string): boolean {
 		return false;
 	}
 	return commands.some(({ words }) => {
-		let wrapper: Set<string> | undefined;
+		let wrapper: string | undefined;
 		for (let i = 0; i < words.length; i++) {
 			const w = words[i]!.text;
 			if (BEFORE_COMMAND.has(w) || /^[A-Za-z_]\w*=/.test(w)) continue;
 			if (wrapper && w.startsWith("-")) {
+				// `command -v sleep`, `command -pV sleep`: only look the command up, never run it.
+				if (wrapper === "command" && /^-[A-Za-z]*[vV]/.test(w)) return false;
 				// An option of the wrapper; `--` ends them. One that takes a value skips that too.
-				if (wrapper.has(w)) i++;
+				if (w === "--") wrapper = undefined;
+				else if (WRAPPERS[wrapper]!.has(w)) i++;
 				continue;
 			}
 			const name = basename(w);
 			if (WRAPPERS[name]) {
-				wrapper = WRAPPERS[name];
+				wrapper = name;
 				continue;
 			}
 			return name === "sleep";

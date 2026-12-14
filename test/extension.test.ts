@@ -718,6 +718,8 @@ describe("a coordinator waiting for members", () => {
 			// Wrappers, with their options skipped.
 			"command -- sleep 30",
 			"command -p sleep 30",
+			"command -v sleep; sleep 30",
+			"command -- -v 2>/dev/null; command -p sleep 1",
 			"env -i sleep 30",
 			"env -u HOME A=1 sleep 30",
 			"/usr/bin/env -- sleep 30",
@@ -741,6 +743,12 @@ describe("a coordinator waiting for members", () => {
 			// A wrapper's option value is not the command.
 			"exec -a sleep true",
 			"env -u sleep true",
+			// command -v / -V only looks the command up, alone or with other flags.
+			"command -v sleep",
+			"command -V sleep",
+			"command -pv sleep",
+			"command -p -v sleep",
+			"command -v sleep && echo found",
 		])
 			expect(isSleep(c), c).toBe(false);
 	});
