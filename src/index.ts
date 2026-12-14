@@ -11,6 +11,7 @@ import { type AutocompleteItem, Box, type Component, Markdown, Text, type TUI } 
 import { Type } from "typebox";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
 import { hasCommit, repoRoot } from "./controller/git.ts";
+import { parseBash } from "./guard.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
 import { formatEntry, formatPage, postedText } from "./member.ts";
 import {
@@ -224,8 +225,25 @@ const TURN_OVER = "Not run: your turn is over.";
  */
 export const COORDINATOR_WAITS_PER_TURN = 3;
 
-/** A bash command that sleeps (`sleep 30`, `sleep 5 && …`, a loop with a sleep in it). */
-export const isSleep = (command: string): boolean => /(^|[\s;&|({])sleep\s+[\d.]/.test(command);
+/** Words before a command that leave it the command bash runs: keywords, wrappers, assignments. */
+const BEFORE_COMMAND = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{", "time", "command", "exec", "nohup", "env"]);
+
+/**
+ * Whether a bash command runs `sleep` (`sleep 30`, `/bin/sleep "$DELAY"`, a loop with a sleep in it),
+ * by the commands bash would run, not the text: `printf 'sleep 30'` does not sleep.
+ */
+export function isSleep(command: string): boolean {
+	let commands: ReturnType<typeof parseBash>;
+	try {
+		commands = parseBash(command);
+	} catch {
+		return false;
+	}
+	return commands.some(({ words }) => {
+		const i = words.findIndex((w) => !BEFORE_COMMAND.has(w.text) && !/^[A-Za-z_]\w*=/.test(w.text));
+		return i >= 0 && basename(words[i]!.text) === "sleep";
+	});
+}
 
 export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 	return function swarmExtension(pi: ExtensionAPI): void {
@@ -255,6 +273,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		let repliesSinceTurnEnd = 0;
 		// Waits for members' posts in the coordinator's current turn (see COORDINATOR_WAITS_PER_TURN).
 		let waits = 0;
+		// Posts read_board has shown the coordinator in this run: a page of these again is not progress.
+		const shown = new Set<number>();
 		/**
 		 * Count one wait in the coordinator's turn. At the limit, its turn ends here (the same latch as
 		 * the post limit's) and the note says why; below it, the note says to end the turn instead.
@@ -622,6 +642,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			});
 			fixture.clear();
 			live = swarm;
+			shown.clear();
 			swarm.subscribe(refresh);
 			// Reserve the coordinator's slot before members start, and charge the planning turn so far.
 			usageTarget = swarm;
@@ -797,9 +818,15 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			executionMode: "sequential",
 			async execute(_id, params) {
 				const page = needLive().read(params.after, params.limit);
-				if (page.entries.length) return { content: text(formatPage(page)), details: {} };
-				// Nothing new: a wait. The last one in a turn ends it.
-				const w = waited(`${formatPage(page)}`);
+				const fresh = page.entries.filter((e) => !shown.has(e.seq));
+				for (const e of page.entries) shown.add(e.seq);
+				// A page with posts it has not read is progress, a page of older history included.
+				if (fresh.length) return { content: text(formatPage(page)), details: {} };
+				// Nothing new, or only posts it has read already: a wait. The last one in a turn ends it.
+				const again = page.entries.length
+					? `Posts #${page.entries[0]!.seq}–#${page.entries.at(-1)!.seq} again: you have read all of them before.`
+					: formatPage(page);
+				const w = waited(again);
 				return { content: text(w.note), details: {}, ...(w.endTurn ? { terminate: true } : {}) };
 			},
 		});

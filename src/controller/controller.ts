@@ -25,7 +25,7 @@ import {
 	type Usage,
 	ZERO_USAGE,
 } from "../types.ts";
-import { type Collected, collectFolder, filesState, folderFiles, folderState, hasFiles } from "./folders.ts";
+import { type Collected, collectFolder, folderFiles, folderState, hasFiles } from "./folders.ts";
 import {
 	addScratchWorktree,
 	addWorktree,
@@ -317,6 +317,10 @@ interface Unmet {
 	who: MemberId[];
 }
 
+/** Why a no-git sign-off whose last command did not run on the workers' files does not count. */
+const UNTESTED =
+	"the workers' files were not all in its folder, unchanged, both before its last command started and after it ended, so that command did not run on them (copy them in one command, then run the checks in the next).";
+
 /** "@a", "@a and @b", "@a, @b and @c". */
 const names = (ids: MemberId[]): string => {
 	const at = ids.map((id) => `@${id}`);
@@ -397,12 +401,13 @@ export class SwarmController implements SwarmSource {
 	private checkedAt = new Map<number, { at?: string; tested: boolean }>();
 	/**
 	 * Subfolder mode: the verifier's sign-offs, by post number. Each records the workers' files when
-	 * it was posted (`state`), the verifier's own folder then (`folder`), why that folder did not hold
-	 * the workers' files as they were (`gap`; undefined when it did), and whether the verifier's last
-	 * bash command ended with its folder as it was at the post (`tested`). It is the folder
-	 * equivalent of a git sign-off's commit: it counts only for files the verifier last ran on.
+	 * it was posted (`state`, and each file's fingerprint in `team`), why the verifier's folder did not
+	 * hold them as they were (`gap`; undefined when it did), and whether every one of them was in its
+	 * folder, unchanged, both just before its last bash command started and just after it ended
+	 * (`tested`). It is the folder equivalent of a git sign-off's commit: it counts only for files the
+	 * verifier's last command ran on. The verifier's own files (test output, notes) do not matter.
 	 */
-	private covered = new Map<number, { state: string; folder: string; gap?: Unmet; tested: boolean }>();
+	private covered = new Map<number, { state: string; team: Map<string, string>; gap?: Unmet; tested: boolean }>();
 	/** A finish was refused while members worked: tell the coordinator when they have all stopped. */
 	private wakeWhenIdle = false;
 	/**
@@ -572,15 +577,7 @@ export class SwarmController implements SwarmSource {
 	 * (the verifier's own extra files do not matter). Two workers with different files at one path
 	 * cannot both be covered: the run would deliver both, so the coordinator must settle which counts.
 	 */
-	private coverage(verifier: MemberId): Unmet | undefined {
-		const team = new Map<string, Map<string, MemberId[]>>();
-		for (const w of this.plan.members.filter((m) => m.role === "worker")) {
-			for (const [rel, hash] of folderFiles(this.folderOf(w.id))) {
-				const versions = team.get(rel) ?? new Map<string, MemberId[]>();
-				versions.set(hash, [...(versions.get(hash) ?? []), w.id]);
-				team.set(rel, versions);
-			}
-		}
+	private coverage(verifier: MemberId, team = this.teamFiles()): Unmet | undefined {
 		const clip = (xs: string[]) =>
 			xs.length > 4 ? `${xs.slice(0, 4).join(", ")} and ${xs.length - 4} more` : xs.join(", ");
 		const conflicts = [...team].filter(([, versions]) => versions.size > 1);
@@ -616,6 +613,19 @@ export class SwarmController implements SwarmSource {
 		};
 	}
 
+	/** Subfolder mode: the workers' files, by path, with each version's fingerprint and its owners. */
+	private teamFiles(): Map<string, Map<string, MemberId[]>> {
+		const team = new Map<string, Map<string, MemberId[]>>();
+		for (const w of this.plan.members.filter((m) => m.role === "worker")) {
+			for (const [rel, hash] of folderFiles(this.folderOf(w.id))) {
+				const versions = team.get(rel) ?? new Map<string, MemberId[]>();
+				versions.set(hash, [...(versions.get(hash) ?? []), w.id]);
+				team.set(rel, versions);
+			}
+		}
+		return team;
+	}
+
 	/**
 	 * Subfolder mode: why no sign-off of the verifier's covers the workers' files as they are now, or
 	 * undefined when one does (see `covered`).
@@ -635,7 +645,7 @@ export class SwarmController implements SwarmSource {
 			return { text: `Files in the workers' folders changed after @${verifier}'s sign-off (#${last.seq}).`, who: v };
 		if (r.gap) return { text: `@${verifier}'s sign-off (#${last.seq}) does not count: ${r.gap.text}`, who: r.gap.who };
 		return {
-			text: `@${verifier}'s sign-off (#${last.seq}) does not count: its folder changed after its last command ran, so nothing it ran checked the files as they were. @mention it to run the checks again and sign off.`,
+			text: `@${verifier}'s sign-off (#${last.seq}) does not count: ${UNTESTED} @mention it to run the checks again and sign off.`,
 			who: v,
 		};
 	}
@@ -928,9 +938,13 @@ export class SwarmController implements SwarmSource {
 			// if the member's last command ended at the commit its checkout is at now.
 			const rec = this.checkedAt.get(entry.seq);
 			if (rec) rec.tested = rec.at !== undefined && req.tested === rec.at;
-			// Without git, `tested` is the state of the member's folder when its last bash command ended.
+			// Without git: the workers' files were in its folder, unchanged, all through its last command.
 			const cov = this.covered.get(entry.seq);
-			if (cov) cov.tested = req.tested === cov.folder;
+			if (cov) {
+				const ran = req.ran;
+				cov.tested =
+					ran !== undefined && [...cov.team].every(([rel, fp]) => ran.before[rel] === fp && ran.after[rel] === fp);
+			}
 			const note = await this.signOffNote(entry);
 			return note ? { entry, note } : { entry };
 		}
@@ -962,10 +976,11 @@ export class SwarmController implements SwarmSource {
 		// only if the verifier's folder holds the workers' files as they are.
 		const report = author?.plan.role === "verifier" && e.kind === "result" && e.to.includes("coordinator");
 		if (report && this.noGit && author) {
-			const gap = this.coverage(author.plan.id);
+			const team = this.teamFiles();
+			const gap = this.coverage(author.plan.id, team);
 			this.covered.set(e.seq, {
 				state: this.workersState(),
-				folder: filesState(this.folderOf(author.plan.id)),
+				team: new Map([...team].map(([rel, versions]) => [rel, [...versions.keys()][0]!])),
 				tested: true,
 				...(gap ? { gap } : {}),
 			});
@@ -1449,7 +1464,7 @@ export class SwarmController implements SwarmSource {
 		if (cov) {
 			if (cov.gap) return `This sign-off does not count: ${cov.gap.text}`;
 			if (!cov.tested)
-				return "Your folder changed after your last command ran, so nothing you ran checked the files as they are now, and this sign-off does not count. Run the checks there again, then post your sign-off again.";
+				return `This sign-off does not count: ${UNTESTED.replace("its folder", "your folder").replace("its last command", "your last command")} Run the checks there again now, then post your sign-off again.`;
 			return undefined;
 		}
 		const rec = this.checkedAt.get(e.seq);
@@ -1625,8 +1640,10 @@ export class SwarmController implements SwarmSource {
 			this.opts.rules ?? DEFAULT_RULES,
 		);
 		for (const id of finding.rewake) this.wake(id);
-		this.timedNudges(now);
+		// A refused finish's recovery comes first: it says what the finish lacked, which a generic
+		// keep-going nudge does not (timedNudges sends none while it is pending).
 		void this.checkStuck();
+		this.timedNudges(now);
 		if (finding.stall && finding.key && !this.alerted.has(finding.key)) {
 			this.alerted.add(finding.key);
 			const r = finding.stall;
@@ -1665,6 +1682,8 @@ export class SwarmController implements SwarmSource {
 			return;
 		}
 		if (!this.opts.policy.keepGoing || (left !== undefined && left <= 0)) return;
+		// A refused finish is pending recovery (checkStuck): its wakes, which carry the reasons, or its end.
+		if (this.stuck) return;
 		// Everyone parked for a full monitor interval: send the coordinator back to work.
 		const quietFor = Math.min(now - this.lastNudgeAt, now - (this.board.entries.at(-1)?.ts ?? now));
 		if (!this.idle() || quietFor < (this.opts.monitorIntervalMs ?? 30_000)) return;

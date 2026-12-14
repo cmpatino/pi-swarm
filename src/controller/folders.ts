@@ -1,7 +1,7 @@
 // Subfolder mode, for a folder that is not in a git repository: each member works in a
 // folder of its own, and at the end of the run the folders are copied into the project.
 import { createHash } from "node:crypto";
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 
 /**
@@ -27,7 +27,8 @@ export function hasFiles(dir: string): boolean {
 }
 
 /**
- * Every file under `dir`, by its path relative to `dir` (with `/`), with a hash of its content.
+ * Every file under `dir`, by its path relative to `dir` (with `/`), with its fingerprint: a hash of
+ * its content, and `+x` when it is executable (a script that runs or not is not the same file).
  * Generated files (caches, dependencies) are left out.
  */
 export function folderFiles(dir: string): Map<string, string> {
@@ -39,7 +40,10 @@ export function folderFiles(dir: string): Map<string, string> {
 			const path = join(d, e.name);
 			const r = rel ? `${rel}/${e.name}` : e.name;
 			if (e.isDirectory()) walk(path, r);
-			else if (e.isFile()) out.set(r, createHash("sha256").update(readFileSync(path)).digest("hex"));
+			else if (e.isFile()) {
+				const exec = (statSync(path).mode & 0o111) !== 0 ? "+x" : "";
+				out.set(r, createHash("sha256").update(readFileSync(path)).digest("hex") + exec);
+			}
 		}
 	};
 	walk(dir, "");

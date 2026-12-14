@@ -7,7 +7,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { BoardClient } from "./board/socket.ts";
 import type { BoardPage } from "./board/store.ts";
-import { filesState } from "./controller/folders.ts";
+import { folderFiles } from "./controller/folders.ts";
 import { bashRefusal } from "./guard.ts";
 import { inside, landsAt, toolPath } from "./paths.ts";
 import type { BoardTool, SwarmPrompts, ToolText } from "./prompts.ts";
@@ -32,7 +32,7 @@ export const ENV = {
 	branches: "PI_SWARM_BRANCHES",
 	/** "1" for a verifier in a git repository: report with each post where its last command ran. */
 	reportHead: "PI_SWARM_REPORT_HEAD",
-	/** "1" for a verifier outside git: report with each post the state of its folder after its last command. */
+	/** "1" for a verifier outside git: report with each post its folder before and after its last command. */
 	reportFolder: "PI_SWARM_REPORT_FOLDER",
 } as const;
 
@@ -104,6 +104,14 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	if (!socket || !member) return;
 	const board = new BoardClient(socket, member);
 	pi.on("session_shutdown", () => board.close());
+	// Outside git, the verifier reports with each post its folder just before its last bash command
+	// started and just after it ended (`ran`): a sign-off counts only for workers' files that were in
+	// its folder, unchanged, the whole time that command ran, so a copy made by the command itself
+	// (`run checks && cp ../worker-1/app.py .`) is not credited as tested.
+	const byFolder = process.env[ENV.reportFolder] === "1";
+	const snapshots = new Map<string, Record<string, string>>();
+	let ran: { before: Record<string, string>; after: Record<string, string> } | undefined;
+	const snapshot = () => Object.fromEntries(folderFiles(process.cwd()));
 	pi.on("tool_call", (event) => {
 		const env = process.env;
 		if (event.toolName === "bash") {
@@ -117,7 +125,9 @@ export default function memberExtension(pi: ExtensionAPI): void {
 				team: env[ENV.team] || undefined,
 				branches: env[ENV.branches]?.split(" ").filter(Boolean),
 			});
-			return why ? { block: true, reason: why } : undefined;
+			if (why) return { block: true, reason: why };
+			if (byFolder) snapshots.set(event.toolCallId, snapshot());
+			return undefined;
 		}
 		if (event.toolName !== "write" && event.toolName !== "edit") return;
 		const path = (event.input as { path?: unknown }).path;
@@ -129,17 +139,15 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	// last bash command ended. The controller credits a sign-off only to that commit, and only if the
 	// checkout is still there: a checkout moved after the tests ran (a wake, or swarm_wait handing
 	// over posts) was not tested.
-	// Outside git, the verifier reports instead the state of its own folder (every file's path and
-	// content) when its last bash command ended: a sign-off counts only if the folder still holds
-	// those files and they are the workers' files as they are.
 	let tested: string | undefined;
-	const byFolder = process.env[ENV.reportFolder] === "1";
 	const follows = process.env[ENV.reportHead] === "1" || byFolder;
 	if (follows)
 		pi.on("tool_result", (event) => {
 			if (event.toolName !== "bash") return;
 			if (byFolder) {
-				tested = filesState(process.cwd());
+				const before = snapshots.get(event.toolCallId);
+				snapshots.delete(event.toolCallId);
+				ran = before ? { before, after: snapshot() } : undefined;
 				return;
 			}
 			try {
@@ -185,6 +193,7 @@ export default function memberExtension(pi: ExtensionAPI): void {
 				op: "post",
 				draft: params,
 				...(follows && tested ? { tested } : {}),
+				...(byFolder && ran ? { ran } : {}),
 			});
 			return { content: text(withNote(postedText(entry), note)), details: { seq: entry.seq } };
 		},
