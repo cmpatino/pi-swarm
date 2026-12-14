@@ -36,6 +36,7 @@ import {
 	findGit,
 	git,
 	gitWrapper,
+	headSync,
 	repoRoot,
 	setAside,
 	snapshotCommit,
@@ -346,6 +347,12 @@ export class SwarmController implements SwarmSource {
 	/** Counts the coordinator's turns, so a refusal repeated within one turn can end it. */
 	private coordinatorTurn = 0;
 	private lastRefusal: { turn: number; unmet: string } | undefined;
+	/**
+	 * In a git repository: the commit the verifier's checkout was at when it posted each of its
+	 * results to the coordinator, by post number. A sign-off counts for the commit it was tested on,
+	 * not the one its text names.
+	 */
+	private checkedAt = new Map<number, string | undefined>();
 	/** Subfolder mode: the verifier's last sign-off, and the workers' folders' state when it was posted. */
 	private signedOff: { seq: number; state: string } | undefined;
 	/** A finish was refused while members worked: tell the coordinator when they have all stopped. */
@@ -463,6 +470,24 @@ export class SwarmController implements SwarmSource {
 			if (this.board.entries[i]?.from === id) return this.board.entries[i];
 		}
 		return undefined;
+	}
+
+	/**
+	 * Why the verifier's reports do not sign off on `head`, or undefined when one does: a sign-off
+	 * names that commit and was posted while the verifier's checkout was at it (recorded on posting).
+	 */
+	private async signOffGap(verifier: MemberId, reports: BoardEntry[], head: string): Promise<string | undefined> {
+		for (const e of reports.slice(-20).reverse())
+			if (this.checkedAt.get(e.seq) === head && (await this.namesCommit([e], head))) return undefined;
+		const sha = head.slice(0, 7);
+		const missing = `@${verifier} has not signed off on the last commit of \`${this.branch}\` (${sha})`;
+		const last = reports.at(-1);
+		if (!last)
+			return `${missing}: a sign-off is a post to @coordinator with kind result that names ${sha}, made while its checkout is at ${sha} (each wake moves it there).`;
+		const at = this.checkedAt.get(last.seq);
+		if (at !== head)
+			return `${missing}: its last sign-off (#${last.seq}) was posted with its checkout at ${at?.slice(0, 7) ?? "no commit"}, so it covers that commit, not ${sha}. @mention it to check ${sha}: each wake moves its checkout there.`;
+		return `${missing}: its last sign-off (#${last.seq}) was made at ${sha} but must name that commit.`;
 	}
 
 	/** Whether any of these posts names `commit` (a SHA or a prefix of 7 or more hex digits of it). */
@@ -754,26 +779,31 @@ export class SwarmController implements SwarmSource {
 
 	// ── Board traffic ────────────────────────────────────────────────────────
 
-	private handle: BoardHandler = (member, req) => {
+	private handle: BoardHandler = async (member, req) => {
 		const m = this.members.get(member);
 		if (!m) throw new Error(`@${member} is not a member of this swarm`);
 		if (req.op === "post") {
 			this.board.checkRules(member, req.draft.text ?? "");
 			const entry = this.board.postSync(member, req.draft);
 			m.posts++;
-			return { entry };
+			const note = await this.signOffNote(entry);
+			return note ? { entry, note } : { entry };
 		}
 		if (req.op === "read") {
 			m.reads++;
 			const since = req.since ?? this.board.cursors.get(member) ?? 0;
-			return { page: this.board.readSync(since, member, req.limit) };
+			const page = this.board.readSync(since, member, req.limit);
+			const note = page.entries.length ? await this.behindNote(m) : undefined;
+			return note ? { page, note } : { page };
 		}
-		// park: if a mention landed after the member last read, hand it over instead of parking.
+		// park: if a mention landed after the member last read, hand it over instead of parking. It
+		// is a wake within the turn: a read-only member's checkout follows the team branch, as on a wake.
 		const unread = this.board.unreadFor(member);
 		if (unread.length) {
 			const entries = this.board.entries.filter((e) => unread.includes(e.seq));
 			this.board.markRead(member, unread.at(-1)!);
-			return { parked: false, unread: entries };
+			const note = this.checkoutNote(await this.followTeam(m, `wait-${m.wakes}-`));
+			return note ? { parked: false, unread: entries, note } : { parked: false, unread: entries };
 		}
 		m.activity = req.reason ? `parked · ${req.reason}` : "parked until an @mention";
 		return { parked: true, unread: [] };
@@ -782,8 +812,10 @@ export class SwarmController implements SwarmSource {
 	private onPost(e: BoardEntry): void {
 		const author = this.members.get(e.from);
 		// A sign-off in subfolder mode speaks for the folders as they are now: later edits undo it.
-		if (author?.plan.role === "verifier" && this.noGit && e.kind === "result" && e.to.includes("coordinator"))
-			this.signedOff = { seq: e.seq, state: this.workersState() };
+		const report = author?.plan.role === "verifier" && e.kind === "result" && e.to.includes("coordinator");
+		if (report && this.noGit) this.signedOff = { seq: e.seq, state: this.workersState() };
+		// Read now, before anything else runs: the checkout the sign-off was made in.
+		else if (report && author) this.checkedAt.set(e.seq, headSync(author.cwd));
 		if (author) {
 			author.lastProgressAt = e.ts;
 			author.lastPost = e.seq;
@@ -1042,17 +1074,53 @@ export class SwarmController implements SwarmSource {
 			...promptVars(this.plan, m.plan, m.cwd, this.branch, this.noGit, this.root),
 			...this.finishVars(),
 		});
-		const sha = latest?.head.slice(0, 7);
-		const at = !latest
-			? undefined
-			: latest.failed
-				? `Your checkout could not be moved to ${sha}, the latest commit of \`${this.branch}\` (${latest.failed}); it is still at ${latest.at?.slice(0, 7) ?? "its last commit"}. Run git checkout --detach ${this.branch} there, then the committed tests as they are and the program on a real input; a sign-off must name ${sha}.`
-				: `Your checkout is now at ${sha}, the latest commit of \`${this.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${sha}.`;
+		return [`New posts for you on the swarm board: ${which}.`, this.checkoutNote(latest), wake]
+			.filter(Boolean)
+			.join("\n\n");
+	}
+
+	/** Where a read-only member's checkout is after following the team branch, and what was kept. */
+	private checkoutNote(latest: Followed | undefined): string | undefined {
+		if (!latest) return undefined;
+		const sha = latest.head.slice(0, 7);
+		const at = latest.failed
+			? `Your checkout could not be moved to ${sha}, the latest commit of \`${this.branch}\` (${latest.failed}); it is still at ${latest.at?.slice(0, 7) ?? "its last commit"}. Run git checkout --detach ${this.branch} there, then the committed tests as they are and the program on a real input; a sign-off must name ${sha}.`
+			: `Your checkout is now at ${sha}, the latest commit of \`${this.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${sha}.`;
 		const kept =
-			latest?.kept.length && latest.keptIn
+			latest.kept.length && latest.keptIn
 				? `Before moving it, the files you changed there and your files at paths that commit now tracks were put in ${latest.keptIn}: ${latest.kept.slice(0, 5).join(", ")}${latest.kept.length > 5 ? ` and ${latest.kept.length - 5} more` : ""}.`
 				: undefined;
-		return [`New posts for you on the swarm board: ${which}.`, at, kept, wake].filter(Boolean).join("\n\n");
+		return [at, kept].filter(Boolean).join("\n\n");
+	}
+
+	/** The team branch's latest commit, or undefined without one. */
+	private teamHead(): Promise<string | undefined> {
+		return git(this.root, "rev-parse", "--verify", "-q", `${this.branch}^{commit}`).catch(() => undefined);
+	}
+
+	/**
+	 * For a read-only member reading the board mid-turn: its checkout moves only on a wake (or a
+	 * swarm_wait that hands it posts), so say when the team branch has moved past it.
+	 */
+	private async behindNote(m: Member): Promise<string | undefined> {
+		if (m.plan.workspace.kind !== "readonly" || !m.worktree || this.noGit) return undefined;
+		const head = await this.teamHead();
+		const at = headSync(m.cwd);
+		if (!head || at === head) return undefined;
+		return `Your checkout is at ${at?.slice(0, 7) ?? "no commit"}, not at ${head.slice(0, 7)}, the latest commit of \`${this.branch}\`. To check ${head.slice(0, 7)}, run git checkout --detach ${this.branch} first; a sign-off counts only for the commit your checkout is at when you post it.`;
+	}
+
+	/**
+	 * For the verifier's sign-off (a result to the coordinator): when its checkout was not at the
+	 * team branch's latest commit, say so in the post's result. Such a sign-off does not count.
+	 */
+	private async signOffNote(e: BoardEntry): Promise<string | undefined> {
+		if (!this.checkedAt.has(e.seq)) return undefined;
+		const at = this.checkedAt.get(e.seq);
+		const head = await this.teamHead();
+		if (!head || at === head) return undefined;
+		const sha = head.slice(0, 7);
+		return `Your checkout is at ${at?.slice(0, 7) ?? "no commit"}, not at ${sha}, the latest commit of \`${this.branch}\`, so this sign-off does not count for ${sha}. Run git checkout --detach ${this.branch}, run the committed tests and the program there, and post your sign-off again naming ${sha}.`;
 	}
 
 	/**
@@ -1064,16 +1132,16 @@ export class SwarmController implements SwarmSource {
 	 * When the checkout cannot be moved, the board and the wake message say why. Undefined when there
 	 * is no commit to follow.
 	 */
-	private async followTeam(m: Member): Promise<Followed | undefined> {
+	private async followTeam(m: Member, label = `wake-${m.wakes}-`): Promise<Followed | undefined> {
 		if (m.plan.workspace.kind !== "readonly" || !m.worktree || this.noGit) return undefined;
-		const head = await git(this.root, "rev-parse", "--verify", "-q", `${this.branch}^{commit}`).catch(() => undefined);
+		const head = await this.teamHead();
 		if (!head) return undefined;
 		const at = await git(m.cwd, "rev-parse", "HEAD").catch(() => undefined);
 		if (at === head) return { head, kept: [] };
 		// A fresh folder of the controller's, outside the member's scratch: nothing it made can redirect the copies.
 		let aside: Awaited<ReturnType<typeof setAside>> = { dir: undefined, kept: [] };
 		try {
-			aside = await setAside(m.cwd, head, join(this.runDir, "kept", m.plan.id), `wake-${m.wakes}-`);
+			aside = await setAside(m.cwd, head, join(this.runDir, "kept", m.plan.id), label);
 			if (aside.error) throw new Error(`could not keep your files first: ${aside.error}`);
 			await git(m.cwd, "checkout", "-q", "--force", "--detach", head);
 			return { head, kept: aside.kept, keptIn: aside.dir };
@@ -1399,10 +1467,9 @@ export class SwarmController implements SwarmSource {
 			const head = await git(this.root, "rev-parse", this.branch).catch(() => this.commit);
 			if (head === this.commit) {
 				unmet.push(`No member has landed a commit on \`${this.branch}\` yet.`);
-			} else if (verifier && head && !(await this.namesCommit(reports, head))) {
-				unmet.push(
-					`@${verifier} has not signed off on the last commit of \`${this.branch}\` (${head.slice(0, 7)}): its sign-off (a post to @coordinator with kind result) must name that commit.`,
-				);
+			} else if (verifier && head) {
+				const gap = await this.signOffGap(verifier, reports, head);
+				if (gap) unmet.push(gap);
 			}
 		} else if (verifier && !reports.length) {
 			unmet.push(`@${verifier} has not signed off yet (a post to @coordinator with kind result).`);

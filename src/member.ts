@@ -64,6 +64,7 @@ export const formatPage = (page: BoardPage): string =>
 	page.entries.length ? page.entries.map(formatEntry).join("\n\n") : `No posts after #${page.last}.`;
 
 const text = (t: string) => [{ type: "text" as const, text: t }];
+const withNote = (t: string, note?: string) => (note ? `${t}\n\n${note}` : t);
 
 /**
  * Why a member's write or edit to `path` is refused, or undefined when it is allowed: members
@@ -143,8 +144,8 @@ export default function memberExtension(pi: ExtensionAPI): void {
 			ref: Type.Optional(Type.Number({ description: "Post number this replies to" })),
 		}),
 		async execute(_id, params) {
-			const { entry } = await board.request<{ entry: BoardEntry }>({ op: "post", draft: params });
-			return { content: text(postedText(entry)), details: { seq: entry.seq } };
+			const { entry, note } = await board.request<{ entry: BoardEntry; note?: string }>({ op: "post", draft: params });
+			return { content: text(withNote(postedText(entry), note)), details: { seq: entry.seq } };
 		},
 	});
 
@@ -161,12 +162,12 @@ export default function memberExtension(pi: ExtensionAPI): void {
 			limit: Type.Optional(Type.Number({ description: "At most this many posts (default 50)" })),
 		}),
 		async execute(_id, params) {
-			const { page } = await board.request<{ page: BoardPage }>({
+			const { page, note } = await board.request<{ page: BoardPage; note?: string }>({
 				op: "read",
 				since: params.after,
 				limit: params.limit,
 			});
-			return { content: text(formatPage(page)), details: { last: page.last } };
+			return { content: text(withNote(formatPage(page), note)), details: { last: page.last } };
 		},
 	});
 
@@ -185,14 +186,19 @@ export default function memberExtension(pi: ExtensionAPI): void {
 			reason: Type.Optional(Type.String({ description: "What you are waiting for" })),
 		}),
 		async execute(_id, params) {
-			const reply = await board.request<{ parked: boolean; unread: BoardEntry[] }>({
+			const reply = await board.request<{ parked: boolean; unread: BoardEntry[]; note?: string }>({
 				op: "park",
 				reason: params.reason,
 			});
 			if (!reply.parked) {
 				// A mention landed while we were finishing: hand it over instead of parking.
 				return {
-					content: text(`New posts for you, so you are not parked:\n\n${reply.unread.map(formatEntry).join("\n\n")}`),
+					content: text(
+						withNote(
+							`New posts for you, so you are not parked:\n\n${reply.unread.map(formatEntry).join("\n\n")}`,
+							reply.note,
+						),
+					),
 					details: { parked: false },
 				};
 			}

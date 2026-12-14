@@ -80,9 +80,19 @@ function land(c: SwarmController, cwd: string, report = true): string {
 	const head = g("rev-parse", c.branch);
 	const commit = g("commit-tree", `${head}^{tree}`, "-p", head, "-m", "landed");
 	g("update-ref", `refs/heads/${c.branch}`, commit);
-	if (report)
-		c.board.postSync("verifier", { text: `Verified ${commit.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
+	if (report) signOff(c, commit);
 	return commit;
+}
+
+/** The verifier's checkout moves to `commit` (as a wake does), then it reports `text` from there. */
+function signOff(
+	c: SwarmController,
+	commit: string,
+	text = `Verified ${commit.slice(0, 7)}. @coordinator signed off.`,
+) {
+	const vwt = join(c.runDir, "worktrees", "verifier");
+	execFileSync("git", ["checkout", "-q", "--force", "--detach", commit], { cwd: vwt, stdio: "pipe" });
+	return c.board.postSync("verifier", { text, kind: "result" });
 }
 
 /** Land a commit adding `path` on `branch`, built in a private index (no checkout holds the branch). */
@@ -539,6 +549,75 @@ describe("SwarmController with real Pi children", () => {
 						e.text.startsWith(`@verifier's checkout could not follow \`${c.branch}\` to ${landed.slice(0, 7)}: `),
 				),
 			).toBe(true);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("a handoff the verifier gets through swarm_wait mid-turn moves its checkout; a sign-off counts for the commit it was made at", async () => {
+		const cwd = repo();
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300 });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const vwt = join(c.runDir, "worktrees", "verifier");
+		const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+		const resultAt = (step: number) =>
+			JSON.stringify(
+				mine()
+					.find((r) => r.member === "verifier" && r.turn === 0 && r.step === step)
+					?.messages.at(-1),
+			);
+		let b = "";
+		let d = "";
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier" || r.turn !== 0) return undefined;
+			switch (r.step) {
+				case 0:
+					return { tool: "read_board" };
+				case 1:
+					// worker-1 lands B and hands it off while the verifier is still in its first turn.
+					b = landFile(cwd, c.branch, "b.py", "b\n");
+					c.board.postSync("worker-1", { text: `Landed ${b.slice(0, 7)}, @verifier please check` });
+					return { tool: "swarm_wait" };
+				case 2:
+					return {
+						tool: "post_message",
+						args: { text: `Checked ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
+					};
+				case 3:
+					// D lands; the verifier reads about it but its checkout stays at B.
+					d = landFile(cwd, c.branch, "d.py", "d\n");
+					c.board.postSync("worker-1", { text: `@coordinator landed ${d.slice(0, 7)} too` });
+					return { tool: "read_board" };
+				case 4:
+					return {
+						tool: "post_message",
+						args: { text: `Checked ${d.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
+					};
+				default:
+					return { tool: "swarm_wait" };
+			}
+		};
+		try {
+			await c.start();
+			await until(() => mine().some((r) => r.member === "verifier" && r.step === 5), 30_000, "verifier's last step");
+			// The same-turn handoff moved the checkout to B and said so.
+			expect(resultAt(2)).toContain("not parked");
+			expect(resultAt(2)).toContain(`Your checkout is now at ${b.slice(0, 7)}, the latest commit of`);
+			expect(c.snapshot().members.find((m) => m.id === "verifier")!.wakes).toBe(1);
+			// Its sign-off was made at the team head: nothing to add.
+			expect(resultAt(3)).not.toContain("does not count");
+			// Reading about D mid-turn says the checkout is behind; a sign-off naming D from B does not count.
+			expect(resultAt(4)).toContain(`Your checkout is at ${b.slice(0, 7)}, not at ${d.slice(0, 7)}`);
+			expect(resultAt(5)).toContain(`so this sign-off does not count for ${d.slice(0, 7)}`);
+			expect(g(vwt, "rev-parse", "HEAD")).toBe(b);
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			const r = (await c.finish("Verified")) as FinishRefusal;
+			expect(r.refused).toContain(
+				`was posted with its checkout at ${b.slice(0, 7)}, so it covers that commit, not ${d.slice(0, 7)}`,
+			);
 		} finally {
 			hook = undefined;
 			await c.stop();
@@ -1082,16 +1161,29 @@ describe("SwarmController with real Pi children", () => {
 			// A commit without a report since.
 			const a = land(c, cwd, false);
 			const unverified = (await c.finish("All landed and verified")) as FinishRefusal;
-			expect(unverified.refused).toMatch(/@verifier has not signed off on the last commit .* must name that commit/);
+			expect(unverified.refused).toContain(
+				`@verifier has not signed off on the last commit of \`${c.branch}\` (${a.slice(0, 7)}): a sign-off is a post to @coordinator with kind result that names ${a.slice(0, 7)}, made while its checkout is at ${a.slice(0, 7)}`,
+			);
 			// A report on commit A does not cover commit B, landed after it; nor do posts that are not reports.
-			c.board.postSync("verifier", { text: `Checked ${a.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
+			signOff(c, a, `Checked ${a.slice(0, 7)}. @coordinator signed off.`);
 			const b = land(c, cwd, false);
 			c.board.postSync("verifier", { text: `@worker-1 is ${b.slice(0, 7)} ready for me?` });
 			c.board.postSync("verifier", { text: "@coordinator still checking, all good so far" });
 			// A status or question to the coordinator naming the latest commit is not a sign-off either.
 			c.board.postSync("verifier", { text: `@coordinator should I test ${b.slice(0, 7)} on big files too?` });
 			expect(((await c.finish("Verified")) as FinishRefusal).refused).toContain(b.slice(0, 7));
+			// A sign-off that names B, made from a checkout still at A, covers A (as in a real run, where
+			// the verifier signed off on a commit it had checked out itself).
 			c.board.postSync("verifier", { text: `Checked ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
+			expect(((await c.finish("Verified")) as FinishRefusal).refused).toMatch(
+				new RegExp(
+					`its last sign-off \\(#\\d+\\) was posted with its checkout at ${a.slice(0, 7)}, so it covers that commit, not ${b.slice(0, 7)}`,
+				),
+			);
+			// Made at B but naming no commit: refused too.
+			signOff(c, b, "@coordinator all checked, signed off.");
+			expect(((await c.finish("Verified")) as FinishRefusal).refused).toContain("was made at");
+			signOff(c, b, `Checked ${b.slice(0, 7)}. @coordinator signed off.`);
 			expect(((await c.finish("Verified")) as RunResults).outcome).toBe("done");
 		} finally {
 			await c.stop();

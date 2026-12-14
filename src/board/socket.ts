@@ -12,7 +12,10 @@ export type BoardRequest =
 	| { op: "read"; since?: number; limit?: number }
 	| { op: "park"; reason?: string };
 
-export type BoardReply = { entry: BoardEntry } | { page: BoardPage } | { parked: boolean; unread: BoardEntry[] };
+/** A reply; `note` is a line from the controller for the member (where its checkout is, say). */
+export type BoardReply = ({ entry: BoardEntry } | { page: BoardPage } | { parked: boolean; unread: BoardEntry[] }) & {
+	note?: string;
+};
 
 export type BoardHandler = (member: MemberId, req: BoardRequest) => Promise<BoardReply> | BoardReply;
 
