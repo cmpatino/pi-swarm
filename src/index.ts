@@ -12,6 +12,7 @@ import { Type } from "typebox";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
 import { hasCommit, repoRoot } from "./controller/git.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
+import { parseBash } from "./guard.ts";
 import { formatEntry, formatPage, postedText } from "./member.ts";
 import {
 	buildPlan,
@@ -217,6 +218,63 @@ const text = (t: string) => [{ type: "text" as const, text: t }];
 /** How a tool call refused after a swarm tool ended the coordinator's turn begins. */
 const TURN_OVER = "Not run: your turn is over.";
 
+/**
+ * Waits for members' posts the coordinator may make in one turn, while a swarm runs: read_board
+ * calls that find nothing new, and bash commands that sleep. Members' posts reach it only once its
+ * turn ends, so the last of these ends its turn.
+ */
+export const COORDINATOR_WAITS_PER_TURN = 3;
+
+/** Words before a command that leave it the command bash runs: keywords, wrappers, assignments. */
+const BEFORE_COMMAND = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{"]);
+
+/**
+ * Commands that run the command after them, and their options that take a value (`env -u NAME`,
+ * `exec -a NAME`, `time -o FILE`): skipped, with their options, to find the command run.
+ */
+const WRAPPERS: Record<string, Set<string>> = {
+	command: new Set(),
+	exec: new Set(["-a"]),
+	nohup: new Set(),
+	time: new Set(["-f", "-o", "--format", "--output"]),
+	env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+};
+
+/**
+ * Whether a bash command runs `sleep` (`sleep 30`, `/bin/sleep "$DELAY"`, a loop with a sleep in it),
+ * by the commands bash would run, not the text: `printf 'sleep 30'` does not sleep.
+ */
+export function isSleep(command: string): boolean {
+	let commands: ReturnType<typeof parseBash>;
+	try {
+		commands = parseBash(command);
+	} catch {
+		return false;
+	}
+	return commands.some(({ words }) => {
+		let wrapper: string | undefined;
+		for (let i = 0; i < words.length; i++) {
+			const w = words[i]!.text;
+			if (BEFORE_COMMAND.has(w) || /^[A-Za-z_]\w*=/.test(w)) continue;
+			if (wrapper && w.startsWith("-")) {
+				// `command -v sleep`, `command -pV sleep`: only look the command up, never run it.
+				if (wrapper === "command" && /^-[A-Za-z]*[vV]/.test(w)) return false;
+				// An option of the wrapper; `--` ends them. One that takes a value skips that too.
+				if (w === "--") wrapper = undefined;
+				else if (WRAPPERS[wrapper]!.has(w)) i++;
+				continue;
+			}
+			const name = basename(w);
+			if (WRAPPERS[name]) {
+				wrapper = name;
+				continue;
+			}
+			return name === "sleep";
+		}
+		return false;
+	});
+}
+
 export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 	return function swarmExtension(pi: ExtensionAPI): void {
 		let policy: SwarmPolicy = { ...DEFAULT_POLICY };
@@ -243,6 +301,26 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// it; and how many of the turn's model replies have ended since.
 		let turnEnd: string | undefined;
 		let repliesSinceTurnEnd = 0;
+		// Waits for members' posts in the coordinator's current turn (see COORDINATOR_WAITS_PER_TURN).
+		let waits = 0;
+		// The pages read_board returned in this turn, by position asked for (after, limit), with the last
+		// post each held: the same position again with no newer post is a poll, not progress.
+		const pagesThisTurn = new Map<string, number>();
+		/**
+		 * Count one wait in the coordinator's turn. At the limit, its turn ends here (the same latch as
+		 * the post limit's) and the note says why; below it, the note says to end the turn instead.
+		 */
+		const waited = (what: string): { note: string; endTurn: boolean } => {
+			waits++;
+			if (waits < COORDINATOR_WAITS_PER_TURN)
+				return {
+					note: `${what} Do not poll the board or sleep to wait: members' posts to you wake you, but only once your turn ends. End your turn now.`,
+					endTurn: false,
+				};
+			const note = `${what} That is ${waits} waits in this turn with nothing new: members' posts reach you only once your turn ends, so waiting cannot bring them sooner. Your turn ends here.`;
+			turnEnd ??= note;
+			return { note, endTurn: true };
+		};
 
 		const source = (): SwarmSource => live ?? fixture;
 		const snapshot = (): SwarmSnapshot | undefined => source().snapshot();
@@ -310,9 +388,15 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// go on). Pi ends a turn only when every result of a tool batch asks to, so from then on every
 		// tool call in this turn is refused and asks too. The swarm tools run one at a time, which makes
 		// their whole batch sequential: the calls after the one that ended the turn are refused at once.
-		pi.on("tool_call", () =>
-			turnEnd ? { block: true, reason: `${TURN_OVER} ${turnEnd}`, terminate: true } : undefined,
-		);
+		// While a swarm runs, a bash command that sleeps is a wait for members' posts: it is refused, and
+		// counts toward the turn's waits.
+		pi.on("tool_call", (event) => {
+			if (turnEnd) return { block: true, reason: `${TURN_OVER} ${turnEnd}`, terminate: true };
+			const command = event.toolName === "bash" ? (event.input as { command?: unknown }).command : undefined;
+			if (typeof command !== "string" || !isSleep(command) || !running()) return undefined;
+			const w = waited("Not run: sleeping does not bring members' posts sooner.");
+			return { block: true, reason: w.note, ...(w.endTurn ? { terminate: true } : {}) };
+		});
 		// Pi refuses a call with malformed arguments before tool_call sees it, and that result never
 		// asks to end the turn. So once a reply after the one that ended the turn still has calls that
 		// were not refused here, the turn is aborted: it ends either way.
@@ -321,8 +405,37 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			repliesSinceTurnEnd++;
 			const results = event.toolResults;
 			const refused = results.every((r) => r.content.some((c) => c.type === "text" && c.text.startsWith(TURN_OVER)));
-			if (repliesSinceTurnEnd >= 2 && results.length && !refused) ctx.abort();
+			if (repliesSinceTurnEnd >= 2 && results.length && !refused) abortKeepingQueue(ctx);
 		});
+
+		// Input the user queued while the coordinator worked, which an abort took out of Pi's queue:
+		// sent again once the aborted turn has settled.
+		let requeue: string | undefined;
+		/**
+		 * Abort the coordinator's turn without losing what the user queued meanwhile. In Pi's terminal UI,
+		 * an extension's abort moves queued steering and follow-up messages back into the editor, ahead
+		 * of anything typed there (joined by blank lines), and they are no longer sent by themselves. So
+		 * take them back out, leave the editor as the user had it, and send them once the turn settles.
+		 * When they cannot be told apart from the typed text, they stay in the editor and the user is told.
+		 */
+		const abortKeepingQueue = (ctx: ExtensionContext) => {
+			const queued = ctx.mode === "tui" && ctx.hasPendingMessages();
+			const typed = queued ? ctx.ui.getEditorText() : "";
+			ctx.abort();
+			if (!queued) return;
+			const now = ctx.ui.getEditorText();
+			if (now === typed) return;
+			const restored = !typed.trim() ? now : now.endsWith(`\n\n${typed}`) ? now.slice(0, -typed.length - 2) : undefined;
+			if (restored === undefined) {
+				ctx.ui.notify(
+					"pi-swarm ended the coordinator's turn, and your queued message was moved back to the editor: press Enter to send it.",
+					"warning",
+				);
+				return;
+			}
+			ctx.ui.setEditorText(typed);
+			requeue = requeue ? `${requeue}\n\n${restored}` : restored;
+		};
 
 		pi.on("session_start", (_event, ctx) => {
 			uiCtx = ctx;
@@ -339,6 +452,8 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			coordinatorActive = true;
 			turnEnd = undefined;
 			repliesSinceTurnEnd = 0;
+			waits = 0;
+			pagesThisTurn.clear();
 			turnUsage = ZERO_USAGE;
 			turnBase = sessionUsage(ctx.sessionManager.getEntries());
 			// A run that ended while the coordinator was idle (its time limit, say) takes nothing from
@@ -383,6 +498,16 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			usageTarget?.recordCoordinatorUsage(ZERO_USAGE);
 			usageTarget?.setCoordinatorBusy(false);
 			if (!running()) usageTarget = undefined;
+			// The user's queued input that pi-swarm's abort took back: it starts the next turn.
+			if (requeue) {
+				const t = requeue;
+				requeue = undefined;
+				(ctx as ExtensionContext | undefined)?.ui?.notify(
+					"pi-swarm ended the coordinator's turn; your queued message is sent now.",
+					"info",
+				);
+				pi.sendUserMessage(t);
+			}
 		});
 
 		// 7a: plan card, drawn as a tool-style box. Collapses to one line once started.
@@ -723,7 +848,21 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 			parameters: Type.Object({ after: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()) }),
 			executionMode: "sequential",
 			async execute(_id, params) {
-				return { content: text(formatPage(needLive().read(params.after, params.limit))), details: {} };
+				const page = needLive().read(params.after, params.limit);
+				// Every page is returned whole. It is a wait when it is empty, or when this turn already read
+				// the same position and nothing newer has been posted since: polling. Paging through
+				// history, read before or not, moves forward and is not. The last wait in a turn ends it.
+				const at = `${params.after ?? "next"}:${params.limit ?? ""}`;
+				const last = page.entries.at(-1)?.seq ?? 0;
+				const polled = pagesThisTurn.has(at) && pagesThisTurn.get(at)! >= last;
+				pagesThisTurn.set(at, last);
+				if (page.entries.length && !polled) return { content: text(formatPage(page)), details: {} };
+				const w = waited(
+					page.entries.length
+						? `${formatPage(page)}\n\nYou read this same page earlier in this turn, and nothing has been posted since.`
+						: formatPage(page),
+				);
+				return { content: text(w.note), details: {}, ...(w.endTurn ? { terminate: true } : {}) };
 			},
 		});
 

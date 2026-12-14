@@ -1,32 +1,77 @@
 // Subfolder mode, for a folder that is not in a git repository: each member works in a
 // folder of its own, and at the end of the run the folders are copied into the project.
 import { createHash } from "node:crypto";
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import {
+	constants,
+	copyFileSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	statSync,
+} from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 
-/** Whether a member's folder holds any file (empty subfolders do not count). */
+/**
+ * Generated folders that are never a member's work: caches, installed dependencies and repository
+ * data. Running a program or its tests writes them, so they neither count as files nor change a
+ * folder's state.
+ */
+const GENERATED_DIRS = new Set([
+	"__pycache__",
+	"node_modules",
+	".git",
+	".venv",
+	".pytest_cache",
+	".mypy_cache",
+	".ruff_cache",
+]);
+const generated = (name: string, dir: boolean): boolean =>
+	dir ? GENERATED_DIRS.has(name) : name.endsWith(".pyc") || name === ".DS_Store";
+
+/** Whether a member's folder holds any file (empty subfolders and generated files do not count). */
 export function hasFiles(dir: string): boolean {
-	if (!existsSync(dir)) return false;
-	return readdirSync(dir, { withFileTypes: true }).some((e) =>
-		e.isDirectory() ? hasFiles(join(dir, e.name)) : e.isFile(),
-	);
+	return folderFiles(dir).size > 0;
+}
+
+/**
+ * Every file under `dir`, by its path relative to `dir` (with `/`), with its fingerprint: a hash of
+ * its content, and its execute bits (`+x111`, `+x011`, …) when any is set: a script that runs or not
+ * is not the same file, and nor is one only some can run.
+ * Generated files (caches, dependencies) are left out.
+ */
+export function folderFiles(dir: string): Map<string, string> {
+	const out = new Map<string, string>();
+	const walk = (d: string, rel: string) => {
+		if (!existsSync(d)) return;
+		for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+			if (generated(e.name, e.isDirectory())) continue;
+			const path = join(d, e.name);
+			const r = rel ? `${rel}/${e.name}` : e.name;
+			if (e.isDirectory()) walk(path, r);
+			else if (e.isFile()) {
+				const x = statSync(path).mode & 0o111;
+				const exec = x ? `+x${x.toString(8).padStart(3, "0")}` : "";
+				out.set(r, createHash("sha256").update(readFileSync(path)).digest("hex") + exec);
+			}
+		}
+	};
+	walk(dir, "");
+	return out;
+}
+
+/** One hash of the files under `dir`, by relative path and content, whatever folder holds them. */
+export function filesState(dir: string): string {
+	const hash = createHash("sha256");
+	for (const [rel, h] of folderFiles(dir)) hash.update(`${rel}\0${h}\0`);
+	return hash.digest("hex");
 }
 
 /** One hash of every file's path and content under these folders: it changes with any edit. */
 export function folderState(dirs: string[]): string {
 	const hash = createHash("sha256");
-	const walk = (dir: string, rel: string) => {
-		if (!existsSync(dir)) return;
-		for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-			const path = join(dir, e.name);
-			if (e.isDirectory()) walk(path, `${rel}/${e.name}`);
-			else if (e.isFile()) hash.update(`${rel}/${e.name}\0`).update(readFileSync(path)).update("\0");
-		}
-	};
-	for (const d of dirs) {
-		hash.update(`${d}\0`);
-		walk(d, "");
-	}
+	for (const d of dirs) hash.update(`${d}\0${filesState(d)}\0`);
 	return hash.digest("hex");
 }
 

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { COORDINATOR_POSTS_PER_TURN } from "../src/controller/controller.ts";
+import { COORDINATOR_WAITS_PER_TURN } from "../src/index.ts";
 import { type Script, StubModel, stubAgentEnv } from "./helpers/stub-model.ts";
 
 const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
@@ -394,6 +395,34 @@ describe("a coordinator that keeps calling tools in real Pi", () => {
 		expect(malformed.turn.length).toBeLessThanOrEqual(2 + COORDINATOR_POSTS_PER_TURN);
 		expect(malformed.settled).toBe(2);
 	}, 360_000);
+
+	it("has its turn ended by read_board polls and bash sleeps that find nothing new", async () => {
+		// git trial 4: after a refused finish, 525 read_board calls in one turn, often with a bash
+		// sleep in between, while the members it waited for could not answer until its turn ended.
+		const waitsEnded = (results: { text: string }[]) =>
+			// (calls refused after the wait that ended the turn repeat its note)
+			results.filter(
+				(x) =>
+					!x.text.startsWith("Not run: your turn is over.") &&
+					x.text.includes(`That is ${COORDINATOR_WAITS_PER_TURN} waits in this turn with nothing new`),
+			);
+		const reads = await loop({ batch: [READ] }, {});
+		expect(reads.turn).toHaveLength(1 + COORDINATOR_WAITS_PER_TURN);
+		expect(reads.results.some((x) => x.text.includes("Do not poll the board or sleep to wait"))).toBe(true);
+		expect(waitsEnded(reads.results)).toHaveLength(1);
+		expect(reads.settled).toBe(2);
+		const SLEEP = { tool: "bash", args: { command: "sleep 30" } };
+		const sleeps = await loop({ batch: [SLEEP, READ] }, {});
+		// The sleep and the read of the first reply, then the sleep of the second ends the turn and the
+		// read after it is refused.
+		expect(sleeps.turn).toHaveLength(3);
+		expect(
+			sleeps.results.some((x) => x.text.startsWith("Not run: sleeping does not bring members' posts sooner.")),
+		).toBe(true);
+		expect(waitsEnded(sleeps.results)).toHaveLength(1);
+		expect(ended(sleeps.results)).toHaveLength(1);
+		expect(sleeps.settled).toBe(2);
+	}, 240_000);
 
 	it("has its turn ended by a repeated refused swarm_finish in a batch", async () => {
 		const r = await loop({ batch: [FINISH, READ] }, {});

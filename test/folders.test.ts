@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { collectFolder, folderState } from "../src/controller/folders.ts";
+import { collectFolder, folderFiles, folderState } from "../src/controller/folders.ts";
 
 const dir = (name: string) => realpathSync(mkdtempSync(join(tmpdir(), `swarm-${name}-`)));
 
@@ -95,5 +95,32 @@ describe("collecting member folders", () => {
 		expect(folderState([from])).toBe(before);
 		writeFileSync(join(from, "b.txt"), "b2\n");
 		expect(folderState([from])).not.toBe(before);
+	});
+
+	it("a file's fingerprint includes whether it is executable", () => {
+		const { from } = setup();
+		const other = mkdtempSync(join(tmpdir(), "swarm-mode-"));
+		writeFileSync(join(from, "run.sh"), "echo hi\n", { mode: 0o644 });
+		writeFileSync(join(other, "run.sh"), "echo hi\n", { mode: 0o755 });
+		chmodSync(join(from, "run.sh"), 0o644);
+		chmodSync(join(other, "run.sh"), 0o755);
+		// The same bytes, one executable: not the same file.
+		expect(folderFiles(from).get("run.sh")).not.toBe(folderFiles(other).get("run.sh"));
+		expect(folderFiles(other).get("run.sh")).toMatch(/\+x111$/);
+		// Executable by group and others but not its owner (0655): not the same as 0755 either.
+		chmodSync(join(from, "run.sh"), 0o655);
+		expect(folderFiles(from).get("run.sh")).toMatch(/\+x011$/);
+		expect(folderFiles(from).get("run.sh")).not.toBe(folderFiles(other).get("run.sh"));
+		chmodSync(join(from, "run.sh"), 0o644);
+		// A chmod changes the folder's state; read and write bits alone do not matter.
+		const before = folderState([from]);
+		chmodSync(join(from, "run.sh"), 0o600);
+		expect(folderState([from])).toBe(before);
+		chmodSync(join(from, "run.sh"), 0o755);
+		const exec = folderState([from]);
+		expect(exec).not.toBe(before);
+		// A chmod that takes the owner's execute bit away (after a sign-off, say) changes it too.
+		chmodSync(join(from, "run.sh"), 0o655);
+		expect(folderState([from])).not.toBe(exec);
 	});
 });

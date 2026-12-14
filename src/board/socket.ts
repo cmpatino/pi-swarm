@@ -12,7 +12,17 @@ export type BoardRequest =
 	 * `tested`: the commit the member's checkout was at when its last bash command ended (none: no
 	 * command yet), so a sign-off counts only for a commit that was there while something ran.
 	 */
-	| { op: "post"; draft: BoardDraft; tested?: string }
+	| {
+			op: "post";
+			draft: BoardDraft;
+			tested?: string;
+			/**
+			 * Without git: the member's folder (file fingerprints by path, see folderFiles) just before
+			 * its last bash command started and just after it ended, so a sign-off counts only for files
+			 * that were there, unchanged, the whole time the command ran.
+			 */
+			ran?: { before: Record<string, string>; after: Record<string, string> };
+	  }
 	| { op: "read"; since?: number; limit?: number }
 	| { op: "park"; reason?: string };
 

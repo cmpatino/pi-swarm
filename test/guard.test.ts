@@ -357,10 +357,12 @@ describe("bashRefusal: the no-git verifier's flow, as its prompt describes it", 
 		const role = loadPrompts(project, {}).sections["role: verifier (no git)"]!;
 		expect(role).toContain("you cannot cd into theirs");
 		expect(role).toContain(
-			"and any project or test config they need, into your own folder unchanged and at the same relative paths (`mkdir -p <dir> && cp <their folder>/<dir>/<file> <dir>/` for a file, and `mkdir -p <parent> && cp -r <their folder>/<parent>/<dir> <parent>/` for a whole folder, such as `mkdir -p src && cp -r <their folder>/src/app src/`)",
+			"copy every worker's whole folder into your own, unchanged, so each file keeps its path: `cp -r <their folder>/. .` once for each worker",
 		);
 		// The prompt's flow, with real folders: every step is allowed.
 		for (const cmd of [
+			`cp -r ${w1}/. .`,
+			`cp -r ${w2}/. . && python3 -m unittest -v`,
 			`mkdir -p test && cp ${join(w2, "test", "test_wordcount.py")} test/`,
 			`cp -r ${join(w1, "src")} .`,
 			`mkdir -p src && cp -r ${join(w1, "src", "wordcount")} src/`,
@@ -376,7 +378,7 @@ describe("bashRefusal: the no-git verifier's flow, as its prompt describes it", 
 		expect(refused(`cp test/test_wordcount.py ${join(w1, "test")}/`, folder)).toMatch(/is outside/);
 	});
 
-	it("the prompt's copy recipes keep a nested folder at its path", () => {
+	it("the prompt's copy recipe keeps a nested folder at its path", () => {
 		const project = mkdtempSync(join(tmpdir(), "swarm-nogit-copy-"));
 		const theirs = join(project, "worker-1");
 		const own = join(project, "verifier");
@@ -386,17 +388,11 @@ describe("bashRefusal: the no-git verifier's flow, as its prompt describes it", 
 		writeFileSync(join(theirs, "src", "wordcount", "__init__.py"), "x\n");
 		writeFileSync(join(theirs, "test", "test_wordcount.py"), "t\n");
 		const role = loadPrompts(project, {}).sections["role: verifier (no git)"]!;
-		// Each recipe in the prompt, with <their folder>, <dir>, <parent> and <file> filled in.
-		const recipes = [...role.matchAll(/`(mkdir -p [^`]+)`/g)].map((m) => m[1]!);
-		expect(recipes).toHaveLength(3);
-		const fill = (r: string, vars: Record<string, string>) =>
-			r.replace(/<their folder>|<dir>|<parent>|<file>/g, (k) => vars[k]!);
-		const commands = [
-			fill(recipes[0]!, { "<their folder>": theirs, "<dir>": "test", "<file>": "test_wordcount.py" }),
-			fill(recipes[1]!, { "<their folder>": theirs, "<parent>": "src", "<dir>": "wordcount" }),
-			recipes[2]!.replace("<their folder>", theirs).replace("src/app", "src/wordcount"),
-		];
-		for (const cmd of [...commands, ...commands]) execFileSync("bash", ["-c", cmd], { cwd: own });
+		// The recipe in the prompt, with <their folder> filled in, run twice.
+		const recipes = [...role.matchAll(/`(cp -r <their folder>[^`]*)`/g)].map((m) => m[1]!);
+		expect(recipes).toEqual(["cp -r <their folder>/. ."]);
+		const cmd = recipes[0]!.replace("<their folder>", theirs);
+		for (const c of [cmd, cmd]) execFileSync("bash", ["-c", c], { cwd: own });
 		expect(readFileSync(join(own, "src", "wordcount", "__init__.py"), "utf8")).toBe("x\n");
 		expect(readFileSync(join(own, "test", "test_wordcount.py"), "utf8")).toBe("t\n");
 		// Not flattened to the top of the verifier's folder, and copied twice without nesting.

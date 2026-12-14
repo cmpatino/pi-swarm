@@ -57,12 +57,23 @@ describe("SWARM.md", () => {
 		expect(v).toContain("without file-editing tools");
 		// A Qwen3.5-9B verifier re-implemented the code and tests inline and passed a CLI that read
 		// its filename instead of the file: it runs the committed tests and the real program.
-		expect(v).toContain("Run the committed tests as they are, with the project's own test command.");
+		expect(v).toContain("run the committed tests as they are, with the project's own test command.");
+		// A verifier ran `cd test && python3 -m unittest …` while the goal's command, run from the top,
+		// found no tests: the goal's own check command is run as written, from the top.
+		expect(v).toContain(
+			"If the goal or your brief gives a command to check the work, run that command exactly as written, from the top of your checkout (your workspace), never from a subfolder",
+		);
 		expect(v).toMatch(/Never rewrite them, or the code they test, in a script of your own/);
 		expect(v).toMatch(/Check each requirement in the goal on the real program.*run the tool on it/);
 		expect(v).toMatch(/If anything fails, do not sign off/);
 		const nv = memberPrompt(plan, plan.members.find((m) => m.id === "verifier")!, "/tmp/s", p, "b", true);
-		expect(nv).toContain("Run their tests as they are");
+		expect(nv).toContain("run their tests as they are");
+		expect(nv).toContain(
+			"run that command exactly as written, from the top of your own folder, never from a subfolder",
+		);
+		// Without git it tests copies of every worker's whole folder, so its sign-off can cover them.
+		expect(nv).toContain("copy every worker's whole folder into your own, unchanged, so each file keeps its path");
+		expect(nv).toContain("If two workers have different files at the same path, do not sign off");
 		expect(nv).toMatch(/If anything fails, do not sign off/);
 	});
 

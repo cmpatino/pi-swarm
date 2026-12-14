@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { CombinedAutocompleteProvider, Editor, type SlashCommand, type TUI } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { fixturePlan } from "../src/fixtures/gguf-peek.ts";
-import { createSwarmExtension, type LiveSwarm, type SwarmFactory } from "../src/index.ts";
+import { createSwarmExtension, isSleep, type LiveSwarm, type SwarmFactory } from "../src/index.ts";
 import { FixtureSource } from "../src/source.ts";
 import { type BoardEntry, ZERO_USAGE } from "../src/types.ts";
 import { plainTheme } from "../src/ui/plain.ts";
@@ -93,7 +93,11 @@ function fakeFactory(
 				log.push(`post ${d.text}`);
 				return e;
 			},
-			read: () => ({ entries: posts, last: posts.length }),
+			// Like the board: posts after `after` (all of them by default), at most `limit`.
+			read: (after = 0, limit?: number) => {
+				const entries = posts.filter((e) => e.seq > after).slice(0, limit);
+				return { entries, last: entries.at(-1)?.seq ?? after };
+			},
 			postAsUser: (t) => swarm.post({ text: t }),
 			deliver: async (id) => `Delivered to @${id}`,
 			nudge: (id) => `Nudged @${id}`,
@@ -650,6 +654,258 @@ describe("loads in real Pi", () => {
 		child.kill("SIGTERM");
 		expect(names).toContain("swarm");
 	}, 40_000);
+});
+
+describe("a coordinator waiting for members", () => {
+	type Result = { content: { text: string }[]; terminate?: boolean };
+	type Blocked = { block: boolean; reason: string; terminate?: boolean } | undefined;
+
+	it("is told to end its turn when read_board finds nothing new, and the third wait (reads or sleeps) ends it", async () => {
+		// The real run: read_board, bash sleep, read_board… hundreds of times in one turn.
+		const f = fakePi();
+		await f.swarmPlan();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		const call = (command: string) =>
+			f.handlers.get("tool_call")?.({ toolName: "bash", input: { command } }, f.ctx) as unknown as Blocked;
+		const first = (await f.tool("read_board", {})) as Result;
+		expect(first.content[0]?.text).toMatch(/^No posts after #0\. Do not poll the board or sleep to wait/);
+		expect(first.content[0]?.text).toContain("End your turn now.");
+		expect(first.terminate).toBeUndefined();
+		// Other commands run; a sleep is refused and counts as a wait.
+		expect(call("git log --oneline")).toBeUndefined();
+		const slept = call("sleep 30 && git log");
+		expect(slept).toMatchObject({ block: true });
+		expect(slept?.reason).toMatch(/^Not run: sleeping does not bring members' posts sooner\./);
+		expect(slept?.terminate).toBeUndefined();
+		const third = (await f.tool("read_board", {})) as Result;
+		expect(third.terminate).toBe(true);
+		expect(third.content[0]?.text).toContain("That is 3 waits in this turn with nothing new");
+		expect(third.content[0]?.text).toContain("Your turn ends here.");
+		// Every later call in the turn is refused, and asks to end it.
+		const after = f.handlers.get("tool_call")?.({ toolName: "read", input: {} }, f.ctx) as unknown as Blocked;
+		expect(after).toMatchObject({ block: true, terminate: true });
+		expect(after?.reason).toMatch(/^Not run: your turn is over\./);
+		// A new turn starts a new count, and a read that finds posts is not a wait.
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		await f.tool("post_message", { text: "@worker-1 status?" });
+		const fresh = (await f.tool("read_board", {})) as Result;
+		expect(fresh.terminate).toBeUndefined();
+		expect(fresh.content[0]?.text).not.toContain("Do not poll");
+		// The third sleep ends the turn too.
+		expect(call("sleep 5")?.terminate).toBeUndefined();
+		expect(call("while true; do sleep 2; done")?.terminate).toBeUndefined();
+		expect(call("sleep 0.5")).toMatchObject({ block: true, terminate: true });
+	});
+
+	it("tells sleeps from other commands by the commands bash runs, not the text", () => {
+		for (const c of [
+			"sleep 30",
+			"sleep 0.5",
+			"cd x && sleep 2",
+			"while :; do sleep 5; done",
+			"(sleep 1)",
+			// An absolute path, a variable or a quoted duration, a wrapper, a substitution, a pipe.
+			"/bin/sleep 30",
+			"/usr/bin/sleep 1",
+			'sleep "$DELAY"',
+			"sleep $((N * 2))",
+			"D=3 sleep $D",
+			"timeout=5; command sleep 2",
+			"echo $(sleep 2)",
+			"git log | sleep 1",
+			"if true; then sleep 1; fi",
+			// Wrappers, with their options skipped.
+			"command -- sleep 30",
+			"command -p sleep 30",
+			"command -v sleep; sleep 30",
+			"command -- -v 2>/dev/null; command -p sleep 1",
+			"env -i sleep 30",
+			"env -u HOME A=1 sleep 30",
+			"/usr/bin/env -- sleep 30",
+			"time -p sleep 30",
+			"exec -a waiter sleep 30",
+			"nohup -- sleep 30",
+		])
+			expect(isSleep(c), c).toBe(true);
+		for (const c of [
+			"sleepy 3",
+			"git log",
+			"echo asleep 3",
+			"python3 sleep.py",
+			// The word sleep as data: quoted, an argument, a comment, a here-document.
+			"printf 'example: sleep 30\\n'",
+			"rg ' sleep 30' src",
+			'grep -rn "sleep 5" .',
+			"echo sleep 30",
+			"git log # then sleep 30",
+			"cat <<EOF\nsleep 30\nEOF",
+			// A wrapper's option value is not the command.
+			"exec -a sleep true",
+			"env -u sleep true",
+			// command -v / -V only looks the command up, alone or with other flags.
+			"command -v sleep",
+			"command -V sleep",
+			"command -pv sleep",
+			"command -p -v sleep",
+			"command -v sleep && echo found",
+		])
+			expect(isSleep(c), c).toBe(false);
+	});
+
+	it("returns every page whole, and counts reading the same position again with nothing newer as a wait", async () => {
+		// Review of #26: read_board({after: 0}) returned the same page every time, and never counted.
+		const f = fakePi();
+		await f.swarmPlan();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		for (const t of ["one", "two", "three"]) await f.tool("post_message", { text: t });
+		const page = async (params: { after?: number; limit?: number }) => {
+			const r = (await f.tool("read_board", params)) as Result;
+			return { text: r.content[0]?.text ?? "", terminate: r.terminate };
+		};
+		// Paging through history, one post at a time, moves forward: not a wait.
+		for (const [after, post] of [
+			[0, "one"],
+			[1, "two"],
+			[2, "three"],
+		] as const) {
+			const r = await page({ after, limit: 1 });
+			expect(r.text, `after ${after}`).toContain(post);
+			expect(r.text).not.toContain("Do not poll");
+		}
+		// The whole board, then the same page again with nothing newer: the posts, and a wait.
+		expect((await page({ after: 0 })).text).not.toContain("Do not poll");
+		const again = await page({ after: 0 });
+		expect(again.text).toContain("three");
+		expect(again.text).toContain("You read this same page earlier in this turn, and nothing has been posted since.");
+		expect(again.text).toContain("Do not poll");
+		expect(again.terminate).toBeUndefined();
+		// A new post moves that position forward: not a wait.
+		await f.tool("post_message", { text: "four" });
+		expect((await page({ after: 0 })).text).not.toContain("Do not poll");
+		// Two more polls: the third wait ends the turn, still with the page's posts.
+		expect((await page({ after: 0 })).terminate).toBeUndefined();
+		const third = await page({ after: 0 });
+		expect(third.terminate).toBe(true);
+		expect(third.text).toContain("four");
+		expect(third.text).toContain("That is 3 waits in this turn with nothing new");
+	});
+
+	it("pages through history it has read before, in a later turn, with each page's posts", async () => {
+		const f = fakePi();
+		await f.swarmPlan();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		for (const t of ["one", "two", "three"]) await f.tool("post_message", { text: t });
+		for (const after of [0, 1, 2]) await f.tool("read_board", { after, limit: 1 });
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		// A later turn reads the same history again, page by page: each comes back whole, none is a wait.
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		for (const [after, post] of [
+			[0, "one"],
+			[1, "two"],
+			[2, "three"],
+		] as const) {
+			const r = (await f.tool("read_board", { after, limit: 1 })) as Result;
+			expect(r.content[0]?.text, `after ${after}`).toContain(post);
+			expect(r.content[0]?.text).not.toContain("Do not poll");
+			expect(r.terminate).toBeUndefined();
+		}
+	});
+
+	it("leaves bash sleeps alone when no swarm runs", async () => {
+		const f = fakePi();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		expect(f.handlers.get("tool_call")?.({ toolName: "bash", input: { command: "sleep 1" } }, f.ctx)).toBeUndefined();
+	});
+});
+
+describe("the turn-end abort and the user's queued input", () => {
+	// Pi's terminal UI on an extension's abort: queued messages leave the queue and go back into the
+	// editor, ahead of what is typed there (interactive-mode restoreQueuedMessagesToEditor).
+	function tui(f: ReturnType<typeof fakePi>, editor: string, queue: string[]) {
+		const state = { editor, queue, aborts: 0 };
+		Object.assign(f.ctx, {
+			mode: "tui",
+			hasPendingMessages: () => state.queue.length > 0,
+			abort: () => {
+				state.aborts++;
+				const queued = state.queue.splice(0).join("\n\n");
+				state.editor = [queued, state.editor].filter((t) => t.trim()).join("\n\n");
+			},
+		});
+		Object.assign(f.ctx.ui, {
+			getEditorText: () => state.editor,
+			setEditorText: (t: string) => {
+				state.editor = t;
+			},
+		});
+		return state;
+	}
+
+	/** A turn that a swarm tool ended, then two replies with calls Pi ran anyway: the fallback aborts. */
+	async function abortedTurn(f: ReturnType<typeof fakePi>) {
+		await f.swarmPlan();
+		f.handlers.get("agent_start")?.({}, f.ctx);
+		f.seen.refusal = { refused: "swarm_finish refused again", endTurn: true };
+		await f.tool("swarm_finish", { summary: "done" });
+		const malformed = { toolResults: [{ content: [{ type: "text", text: "Validation failed for tool read_board" }] }] };
+		f.handlers.get("turn_end")?.(malformed, f.ctx);
+		f.handlers.get("turn_end")?.(malformed, f.ctx);
+	}
+
+	it("sends the user's queued messages once the aborted turn settles, and leaves the editor as it was", async () => {
+		const f = fakePi();
+		const state = tui(f, "half-typed", ["@worker-1 also add a README", "and a LICENSE"]);
+		const before = f.userMessages.length;
+		await abortedTurn(f);
+		expect(state.aborts).toBe(1);
+		expect(state.editor).toBe("half-typed");
+		expect(f.userMessages).toHaveLength(before);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.userMessages.slice(before)).toEqual(["@worker-1 also add a README\n\nand a LICENSE"]);
+		expect(f.notes.at(-1)).toBe("pi-swarm ended the coordinator's turn; your queued message is sent now.");
+		// Only once.
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.userMessages).toHaveLength(before + 1);
+	});
+
+	it("with an empty editor, sends the queued messages and leaves it empty", async () => {
+		const f = fakePi();
+		const state = tui(f, "", ["@verifier run it again"]);
+		const before = f.userMessages.length;
+		await abortedTurn(f);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(state.editor).toBe("");
+		expect(f.userMessages.slice(before)).toEqual(["@verifier run it again"]);
+	});
+
+	it("tells the user when the queued messages cannot be told apart from the editor's text", async () => {
+		const f = fakePi();
+		const state = tui(f, "typed", ["queued"]);
+		// The editor changes some other way as the abort restores the queue.
+		const abort = (f.ctx as unknown as { abort: () => void }).abort;
+		(f.ctx as unknown as { abort: () => void }).abort = () => {
+			abort();
+			state.editor = `${state.editor} and more`;
+		};
+		const before = f.userMessages.length;
+		await abortedTurn(f);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(f.userMessages).toHaveLength(before);
+		expect(state.editor).toBe("queued\n\ntyped and more");
+		expect(f.notes.at(-1)).toMatch(/your queued message was moved back to the editor: press Enter to send it/);
+	});
+
+	it("with nothing queued, only aborts", async () => {
+		const f = fakePi();
+		const state = tui(f, "typed", []);
+		const before = f.userMessages.length;
+		await abortedTurn(f);
+		f.handlers.get("agent_settled")?.({}, f.ctx);
+		expect(state.aborts).toBe(1);
+		expect(state.editor).toBe("typed");
+		expect(f.userMessages).toHaveLength(before);
+	});
 });
 
 describe("finishing and planning", () => {
