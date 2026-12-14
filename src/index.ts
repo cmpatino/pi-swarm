@@ -214,6 +214,9 @@ export const defaultFactory: SwarmFactory = (opts) => {
 
 const text = (t: string) => [{ type: "text" as const, text: t }];
 
+/** How a tool call refused after a swarm tool ended the coordinator's turn begins. */
+const TURN_OVER = "Not run: your turn is over.";
+
 export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 	return function swarmExtension(pi: ExtensionAPI): void {
 		let policy: SwarmPolicy = { ...DEFAULT_POLICY };
@@ -236,8 +239,10 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// A planning turn started by /swarm <goal>: whether the model called swarm_plan, and whether it
 		// has been reminded once.
 		let planning: { goal: string; called: boolean; nudged: boolean } | undefined;
-		// Set when a swarm tool has ended the coordinator's current turn: why, for the calls refused after it.
+		// Set when a swarm tool has ended the coordinator's current turn: why, for the calls refused after
+		// it; and how many of the turn's model replies have ended since.
 		let turnEnd: string | undefined;
+		let repliesSinceTurnEnd = 0;
 
 		const source = (): SwarmSource => live ?? fixture;
 		const snapshot = (): SwarmSnapshot | undefined => source().snapshot();
@@ -306,8 +311,18 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		// tool call in this turn is refused and asks too. The swarm tools run one at a time, which makes
 		// their whole batch sequential: the calls after the one that ended the turn are refused at once.
 		pi.on("tool_call", () =>
-			turnEnd ? { block: true, reason: `Not run: your turn is over. ${turnEnd}`, terminate: true } : undefined,
+			turnEnd ? { block: true, reason: `${TURN_OVER} ${turnEnd}`, terminate: true } : undefined,
 		);
+		// Pi refuses a call with malformed arguments before tool_call sees it, and that result never
+		// asks to end the turn. So once a reply after the one that ended the turn still has calls that
+		// were not refused here, the turn is aborted: it ends either way.
+		pi.on("turn_end", (event, ctx) => {
+			if (!turnEnd) return;
+			repliesSinceTurnEnd++;
+			const results = event.toolResults;
+			const refused = results.every((r) => r.content.some((c) => c.type === "text" && c.text.startsWith(TURN_OVER)));
+			if (repliesSinceTurnEnd >= 2 && results.length && !refused) ctx.abort();
+		});
 
 		pi.on("session_start", (_event, ctx) => {
 			uiCtx = ctx;
@@ -323,6 +338,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		pi.on("agent_start", (_event, ctx) => {
 			coordinatorActive = true;
 			turnEnd = undefined;
+			repliesSinceTurnEnd = 0;
 			turnUsage = ZERO_USAGE;
 			turnBase = sessionUsage(ctx.sessionManager.getEntries());
 			// A run that ended while the coordinator was idle (its time limit, say) takes nothing from
@@ -346,6 +362,7 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 		pi.on("agent_settled", (event, ctx) => {
 			coordinatorActive = false;
 			turnEnd = undefined;
+			repliesSinceTurnEnd = 0;
 			if (planning) {
 				const p = planning;
 				if (p.called || (event as { aborted?: boolean }).aborted) planning = undefined;

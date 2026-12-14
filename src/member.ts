@@ -29,6 +29,8 @@ export const ENV = {
 	team: "PI_SWARM_TEAM_BRANCH",
 	/** Every member's own branch, space-separated: only its owner may move it. */
 	branches: "PI_SWARM_BRANCHES",
+	/** "1" for a verifier in a git repository: report with each post where its last command ran. */
+	reportHead: "PI_SWARM_REPORT_HEAD",
 } as const;
 
 /** A tool's description, snippet and guidelines: SWARM.md's text over the built-in one. */
@@ -119,12 +121,13 @@ export default function memberExtension(pi: ExtensionAPI): void {
 		const why = typeof path === "string" ? outsideWorkspace(path, process.cwd(), env[ENV.scratch]) : undefined;
 		return why ? { block: true, reason: why } : undefined;
 	});
-	// A read-only member (the verifier: a team branch and no branch of its own) reports, with each
-	// post, the commit its checkout was at when its last bash command ended. The controller credits a
-	// sign-off only to that commit, and only if the checkout is still there: a checkout moved after
-	// the tests ran (a wake, or swarm_wait handing over posts) was not tested.
+	// The verifier, in any git workspace (a detached checkout of its own, a worktree on its own
+	// branch, or the shared checkout), reports with each post the commit its checkout was at when its
+	// last bash command ended. The controller credits a sign-off only to that commit, and only if the
+	// checkout is still there: a checkout moved after the tests ran (a wake, or swarm_wait handing
+	// over posts) was not tested.
 	let tested: string | undefined;
-	const follows = Boolean(process.env[ENV.team]) && !process.env[ENV.own];
+	const follows = process.env[ENV.reportHead] === "1";
 	if (follows)
 		pi.on("tool_result", (event) => {
 			if (event.toolName !== "bash") return;

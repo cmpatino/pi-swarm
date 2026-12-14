@@ -388,7 +388,12 @@ describe("a coordinator that keeps calling tools in real Pi", () => {
 		expect(readPost.turn).toHaveLength(2 + COORDINATOR_POSTS_PER_TURN);
 		expect(ended(readPost.results)).toHaveLength(2);
 		expect(readPost.settled).toBe(2);
-	}, 300_000);
+		// A call Pi refuses itself (malformed arguments) never reaches the latch: the turn is aborted
+		// after the next reply instead.
+		const malformed = await loop({ batch: [POST, { tool: "read_board", args: { after: "invalid" } }] }, {});
+		expect(malformed.turn.length).toBeLessThanOrEqual(2 + COORDINATOR_POSTS_PER_TURN);
+		expect(malformed.settled).toBe(2);
+	}, 360_000);
 
 	it("has its turn ended by a repeated refused swarm_finish in a batch", async () => {
 		const r = await loop({ batch: [FINISH, READ] }, {});

@@ -699,6 +699,61 @@ describe("SwarmController with real Pi children", () => {
 		}
 	}, 90_000);
 
+	it("a verifier with a worktree of its own signs off on the head it tested there, and the run finishes", async () => {
+		const cwd = repo();
+		const p = plan();
+		p.members = p.members.map((m) =>
+			m.id === "verifier" ? { ...m, workspace: { kind: "worktree", branch: "swarm/verifier" } } : m,
+		);
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300, plan: p });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		let b = "";
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			if (r.turn !== 1) return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			switch (r.round) {
+				case 0:
+					return { tool: "read_board" };
+				case 1:
+					// Bring its own branch up to the team head, and run the test there.
+					return {
+						tool: "bash",
+						args: {
+							command:
+								'git merge -q --ff-only "$PI_SWARM_TEAM_BRANCH" && sh test.sh && echo B_TEST_PASS; echo HEAD=$(git rev-parse HEAD)',
+						},
+					};
+				case 2:
+					return {
+						tool: "post_message",
+						args: { text: `Tests pass on ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
+					};
+				default:
+					return { tool: "swarm_wait" };
+			}
+		};
+		try {
+			await c.start();
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			b = landFile(cwd, c.branch, "test.sh", "exit 0\n");
+			c.board.postSync("worker-1", { text: `Landed ${b.slice(0, 7)}, @verifier please check` });
+			const verifier = (round: number) =>
+				mine().find((r) => r.member === "verifier" && r.turn === 1 && r.round === round);
+			await until(() => verifier(3) !== undefined, 30_000, "the verifier's sign-off");
+			const ran = JSON.stringify(verifier(2)?.messages.at(-1));
+			expect(ran).toContain("B_TEST_PASS");
+			expect(ran).toContain(`HEAD=${b}`);
+			expect(JSON.stringify(verifier(3)?.messages.at(-1))).not.toContain("does not count");
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked again");
+			expect(((await c.finish("Verified")) as RunResults).outcome).toBe("done");
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
 	it("warns at the end of a run when the user's checkout changed", async () => {
 		const cwd = repo();
 		const c = controller(cwd);

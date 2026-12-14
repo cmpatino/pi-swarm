@@ -778,6 +778,8 @@ export class SwarmController implements SwarmSource {
 				TMP: scratch,
 				TEMP: scratch,
 				...this.gitPin(m, scratch),
+				// A verifier's sign-off counts only where its last command ran: it reports that commit.
+				...(m.plan.role === "verifier" && !this.noGit ? { PI_SWARM_REPORT_HEAD: "1" } : {}),
 			},
 			onEvent: (e) => {
 				if (m.generation === gen) this.onEvent(m, e);
