@@ -25,7 +25,7 @@ import {
 	type Usage,
 	ZERO_USAGE,
 } from "../types.ts";
-import { type Collected, collectFolder, folderState, hasFiles } from "./folders.ts";
+import { type Collected, collectFolder, filesState, folderFiles, folderState, hasFiles } from "./folders.ts";
 import {
 	addScratchWorktree,
 	addWorktree,
@@ -256,8 +256,9 @@ export function promptVars(
 
 /**
  * The coordinator's one rule for swarm_finish ({{finish}}). Without a time limit: once the verifier
- * has signed off (on a commit of the team branch; without git, on the workers' latest handoffs). With one, while more than the warning time is left the work is not done, so
- * swarm_finish is refused unless a stated blocker stops all useful work.
+ * has signed off (on a commit of the team branch; without git, on the workers' files as they are
+ * now). With one, while more than the warning time is left the work is not done, so swarm_finish
+ * is refused unless a stated blocker stops all useful work.
  */
 export function finishRule(
 	verifier: string,
@@ -266,7 +267,7 @@ export function finishRule(
 ): string {
 	const signed = branch
 		? `@${verifier} has signed off on a commit of \`${branch}\`, saying which commit`
-		: `@${verifier} has signed off on every worker's latest handoff`;
+		: `@${verifier} has signed off on the workers' files as they are now`;
 	if (!timed) return `Call swarm_finish when ${signed}.`;
 	return [
 		`This run has a time budget: about ${minutesOf(timed.leftMs)} minutes remain.`,
@@ -294,6 +295,11 @@ const minutesOf = (ms: number) => Math.max(0, Math.round(ms / 60_000));
 export const COORDINATOR_POSTS_PER_TURN = 5;
 /** Refused swarm_finish calls in a row, with nothing posted or landed by members between them, that end the run. */
 export const REFUSALS_WITHOUT_PROGRESS = 3;
+/**
+ * Wakes the controller sends, in a whole run, to get going again a run in which every member has
+ * stopped after a refused swarm_finish. The next time it is stuck, the run ends.
+ */
+export const STUCK_WAKES = 2;
 
 /** What swarm_finish returns when it is too early to finish. */
 export interface FinishRefusal {
@@ -304,6 +310,18 @@ export interface FinishRefusal {
 	 */
 	endTurn?: boolean;
 }
+
+/** Something a finish still lacks, and the members who can do something about it. */
+interface Unmet {
+	text: string;
+	who: MemberId[];
+}
+
+/** "@a", "@a and @b", "@a, @b and @c". */
+const names = (ids: MemberId[]): string => {
+	const at = ids.map((id) => `@${id}`);
+	return at.length > 1 ? `${at.slice(0, -1).join(", ")} and ${at.at(-1)}` : (at[0] ?? "");
+};
 
 /** What the coordinator's tool call returns once the run has ended because it could not go on. */
 const stuckNote = (text: string) =>
@@ -377,10 +395,24 @@ export class SwarmController implements SwarmSource {
 	 * (`tested`). A sign-off counts for the commit it was tested on, not the one its text names.
 	 */
 	private checkedAt = new Map<number, { at?: string; tested: boolean }>();
-	/** Subfolder mode: the verifier's last sign-off, and the workers' folders' state when it was posted. */
-	private signedOff: { seq: number; state: string } | undefined;
+	/**
+	 * Subfolder mode: the verifier's sign-offs, by post number. Each records the workers' files when
+	 * it was posted (`state`), the verifier's own folder then (`folder`), why that folder did not hold
+	 * the workers' files as they were (`gap`; undefined when it did), and whether the verifier's last
+	 * bash command ended with its folder as it was at the post (`tested`). It is the folder
+	 * equivalent of a git sign-off's commit: it counts only for files the verifier last ran on.
+	 */
+	private covered = new Map<number, { state: string; folder: string; gap?: Unmet; tested: boolean }>();
 	/** A finish was refused while members worked: tell the coordinator when they have all stopped. */
 	private wakeWhenIdle = false;
+	/**
+	 * The last swarm_finish refused with no member at work: what it lacked and who can act on each,
+	 * and the members' progress then. Cleared by a refusal while members work.
+	 */
+	private stuck: { progress: string; gaps: Unmet[] } | undefined;
+	/** The wakes checkStuck has sent: whom, and the members' progress when it did. */
+	private stuckWakes: { who: MemberId[]; progress: string }[] = [];
+	private checkingStuck = false;
 	private warned = false;
 	private ending = false;
 	private endingAt: number | undefined;
@@ -532,6 +564,80 @@ export class SwarmController implements SwarmSource {
 	/** The content of the workers' folders, as one hash, in subfolder mode. */
 	private workersState(): string {
 		return folderState(this.plan.members.filter((m) => m.role === "worker").map((m) => this.folderOf(m.id)));
+	}
+
+	/**
+	 * Subfolder mode: why the verifier's folder does not hold the workers' files as they are now, or
+	 * undefined when it does. Each worker file must be in it at the same path with the same content
+	 * (the verifier's own extra files do not matter). Two workers with different files at one path
+	 * cannot both be covered: the run would deliver both, so the coordinator must settle which counts.
+	 */
+	private coverage(verifier: MemberId): Unmet | undefined {
+		const team = new Map<string, Map<string, MemberId[]>>();
+		for (const w of this.plan.members.filter((m) => m.role === "worker")) {
+			for (const [rel, hash] of folderFiles(this.folderOf(w.id))) {
+				const versions = team.get(rel) ?? new Map<string, MemberId[]>();
+				versions.set(hash, [...(versions.get(hash) ?? []), w.id]);
+				team.set(rel, versions);
+			}
+		}
+		const clip = (xs: string[]) =>
+			xs.length > 4 ? `${xs.slice(0, 4).join(", ")} and ${xs.length - 4} more` : xs.join(", ");
+		const conflicts = [...team].filter(([, versions]) => versions.size > 1);
+		if (conflicts.length)
+			return {
+				text: `${conflicts
+					.slice(0, 3)
+					.map(([rel, versions]) => `${names([...versions.values()].flat())} have different versions of ${rel}`)
+					.join(
+						"; ",
+					)}, so the run would deliver more than one. The worker who does not own the file deletes its copy, then @${verifier} copies the files again and checks them.`,
+				who: ["coordinator"],
+			};
+		const mine = folderFiles(this.folderOf(verifier));
+		const missing: string[] = [];
+		const differ: string[] = [];
+		for (const [rel, versions] of team) {
+			const [hash, owners] = [...versions][0]!;
+			const at = `${rel} (@${owners[0]}'s)`;
+			if (!mine.has(rel)) missing.push(at);
+			else if (mine.get(rel) !== hash) differ.push(at);
+		}
+		if (!missing.length && !differ.length) return undefined;
+		const what = [
+			differ.length ? `${clip(differ)} ${differ.length === 1 ? "is" : "are"} not the same in its folder` : "",
+			missing.length ? `${clip(missing)} ${missing.length === 1 ? "is" : "are"} not in its folder` : "",
+		]
+			.filter(Boolean)
+			.join(", and ");
+		return {
+			text: `@${verifier} did not check the workers' files as they are: ${what}. It copies each worker's folder into its own unchanged (cp -r <their folder>/. .), runs the checks there, then signs off again.`,
+			who: [verifier],
+		};
+	}
+
+	/**
+	 * Subfolder mode: why no sign-off of the verifier's covers the workers' files as they are now, or
+	 * undefined when one does (see `covered`).
+	 */
+	private coverageGap(verifier: MemberId, reports: BoardEntry[]): Unmet | undefined {
+		const state = this.workersState();
+		for (const e of reports.slice(-20).reverse()) {
+			const r = this.covered.get(e.seq);
+			if (r && !r.gap && r.tested && r.state === state) return undefined;
+		}
+		const v = [verifier];
+		const last = reports.at(-1);
+		const r = last && this.covered.get(last.seq);
+		if (!last || !r)
+			return { text: `@${verifier} has not signed off (a post to @coordinator with kind result).`, who: v };
+		if (r.state !== state)
+			return { text: `Files in the workers' folders changed after @${verifier}'s sign-off (#${last.seq}).`, who: v };
+		if (r.gap) return { text: `@${verifier}'s sign-off (#${last.seq}) does not count: ${r.gap.text}`, who: r.gap.who };
+		return {
+			text: `@${verifier}'s sign-off (#${last.seq}) does not count: its folder changed after its last command ran, so nothing it ran checked the files as they were. @mention it to run the checks again and sign off.`,
+			who: v,
+		};
 	}
 
 	/** A member's own folder in subfolder mode. */
@@ -780,6 +886,8 @@ export class SwarmController implements SwarmSource {
 				...this.gitPin(m, scratch),
 				// A verifier's sign-off counts only where its last command ran: it reports that commit.
 				...(m.plan.role === "verifier" && !this.noGit ? { PI_SWARM_REPORT_HEAD: "1" } : {}),
+				// Without git, the state of its own folder there: a sign-off counts only for files it ran on.
+				...(m.plan.role === "verifier" && this.noGit ? { PI_SWARM_REPORT_FOLDER: "1" } : {}),
 			},
 			onEvent: (e) => {
 				if (m.generation === gen) this.onEvent(m, e);
@@ -820,6 +928,9 @@ export class SwarmController implements SwarmSource {
 			// if the member's last command ended at the commit its checkout is at now.
 			const rec = this.checkedAt.get(entry.seq);
 			if (rec) rec.tested = rec.at !== undefined && req.tested === rec.at;
+			// Without git, `tested` is the state of the member's folder when its last bash command ended.
+			const cov = this.covered.get(entry.seq);
+			if (cov) cov.tested = req.tested === cov.folder;
 			const note = await this.signOffNote(entry);
 			return note ? { entry, note } : { entry };
 		}
@@ -827,7 +938,9 @@ export class SwarmController implements SwarmSource {
 			m.reads++;
 			const since = req.since ?? this.board.cursors.get(member) ?? 0;
 			const page = this.board.readSync(since, member, req.limit);
-			const note = page.entries.length ? await this.behindNote(m) : undefined;
+			const note = page.entries.length
+				? await this.behindNote(m)
+				: "Nothing new. Do not poll the board: once your work is posted, call swarm_wait, and a mention wakes you.";
 			return note ? { page, note } : { page };
 		}
 		// park: if a mention landed after the member last read, hand it over instead of parking. It
@@ -845,9 +958,18 @@ export class SwarmController implements SwarmSource {
 
 	private onPost(e: BoardEntry): void {
 		const author = this.members.get(e.from);
-		// A sign-off in subfolder mode speaks for the folders as they are now: later edits undo it.
+		// A sign-off in subfolder mode speaks for the folders as they are now (later edits undo it), and
+		// only if the verifier's folder holds the workers' files as they are.
 		const report = author?.plan.role === "verifier" && e.kind === "result" && e.to.includes("coordinator");
-		if (report && this.noGit) this.signedOff = { seq: e.seq, state: this.workersState() };
+		if (report && this.noGit && author) {
+			const gap = this.coverage(author.plan.id);
+			this.covered.set(e.seq, {
+				state: this.workersState(),
+				folder: filesState(this.folderOf(author.plan.id)),
+				tested: true,
+				...(gap ? { gap } : {}),
+			});
+		}
 		// Read now, before anything else runs: the checkout the sign-off was made in.
 		else if (report && author) this.checkedAt.set(e.seq, { at: headSync(author.cwd), tested: true });
 		if (author) {
@@ -905,6 +1027,7 @@ export class SwarmController implements SwarmSource {
 		else {
 			this.pump();
 			this.endIfBudgetHeld();
+			void this.checkStuck();
 		}
 		this.emit();
 	}
@@ -1077,6 +1200,67 @@ export class SwarmController implements SwarmSource {
 		if (gone && !ms.some((m) => m.child && !m.child.exited && !m.stopping))
 			return "no worker or verifier is running any more, so no one can be woken";
 		return undefined;
+	}
+
+	/** What members have done so far: their last post, and the team branch's head or the workers' files. */
+	private async progress(): Promise<string> {
+		const posted = Math.max(0, ...[...this.members.values()].map((m) => m.lastPost ?? 0));
+		return `${posted}:${this.noGit ? this.workersState() : await this.teamHead()}`;
+	}
+
+	/**
+	 * True when nothing is left to happen on its own: no turn in progress or queued (the coordinator's
+	 * included), no post waiting for a member or the coordinator to read it (the monitor retries those
+	 * wakes), and no wake promised for when members stop.
+	 */
+	private settled(): boolean {
+		if (!this.idle() || this.wakeWhenIdle) return false;
+		if (this.board.unreadFor("coordinator").length) return false;
+		return [...this.members.values()].every(
+			(m) => !m.child || m.child.exited || m.stopping || !this.board.unreadFor(m.plan.id).length,
+		);
+	}
+
+	/**
+	 * A run is stuck when swarm_finish was refused and then everyone stopped, with no wake pending:
+	 * nobody will act again on their own. Wake whoever can unblock it, with what the finish lacked:
+	 * the coordinator when members have changed something since the refusal (so it can try again),
+	 * otherwise the members the refusal names. At most STUCK_WAKES wakes in a run, never the same one
+	 * twice with nothing changed in between; after that the run ends as one that cannot go on.
+	 */
+	private async checkStuck(): Promise<void> {
+		const refused = this.stuck;
+		if (!refused || this.checkingStuck || this.ended || this.finishing || !this.settled()) return;
+		if (this.phase !== "running" && this.phase !== "stalled") return;
+		this.checkingStuck = true;
+		try {
+			const progress = await this.progress();
+			if (this.stuck !== refused || this.ended || this.finishing || !this.settled()) return;
+			const running = (id: MemberId) => {
+				const m = this.members.get(id);
+				return id === "coordinator" || Boolean(m?.child && !m.child.exited && !m.stopping);
+			};
+			const named = [...new Set(refused.gaps.flatMap((g) => g.who))].filter(running);
+			const who = progress !== refused.progress || !named.length ? ["coordinator"] : named;
+			const last = this.stuckWakes.at(-1);
+			const again = last && last.progress === progress && last.who.join() === who.join();
+			const lacked = refused.gaps.map((g) => `- ${g.text}`).join("\n");
+			if (again || this.stuckWakes.length >= STUCK_WAKES) {
+				const woken = this.stuckWakes.map((w) => names(w.who)).join(", then ");
+				await this.endStuck(
+					`swarm_finish was refused, then every member stopped with nothing left to wake them${woken ? `, and waking ${woken} with the reason changed nothing that lets it finish` : ""}`,
+				);
+				return;
+			}
+			this.stuckWakes.push({ who, progress });
+			const text =
+				who[0] === "coordinator"
+					? `@coordinator every member has stopped since swarm_finish was refused for:\n${lacked}\n\nMembers have posted or changed files since. If the verifier has now signed off on the latest work, call swarm_finish; otherwise @mention who must act. Nothing else will wake anyone.`
+					: `${names(who)} swarm_finish was refused, and every member has stopped, so the run is stuck until you act. It lacked:\n${lacked}\n\nDo what it needs now, then post to @coordinator what you did.`;
+			this.board.postSync("system", { kind: "system", to: who, text });
+		} finally {
+			this.checkingStuck = false;
+		}
 	}
 
 	/** The coordinator is idle and the budget holds every member: nothing can happen, so end the run. */
@@ -1258,6 +1442,13 @@ export class SwarmController implements SwarmSource {
 	 * team branch's latest commit, say so in the post's result. Such a sign-off does not count.
 	 */
 	private async signOffNote(e: BoardEntry): Promise<string | undefined> {
+		const cov = this.covered.get(e.seq);
+		if (cov) {
+			if (cov.gap) return `This sign-off does not count: ${cov.gap.text}`;
+			if (!cov.tested)
+				return "Your folder changed after your last command ran, so nothing you ran checked the files as they are now, and this sign-off does not count. Run the checks there again, then post your sign-off again.";
+			return undefined;
+		}
 		const rec = this.checkedAt.get(e.seq);
 		if (!rec) return undefined;
 		const at = rec.at;
@@ -1406,6 +1597,7 @@ export class SwarmController implements SwarmSource {
 				text: "Every member has ended its turn. If the work is done and verified, call swarm_finish now.",
 			});
 		}
+		void this.checkStuck();
 		this.emit();
 	}
 
@@ -1432,6 +1624,7 @@ export class SwarmController implements SwarmSource {
 		);
 		for (const id of finding.rewake) this.wake(id);
 		this.timedNudges(now);
+		void this.checkStuck();
 		if (finding.stall && finding.key && !this.alerted.has(finding.key)) {
 			this.alerted.add(finding.key);
 			const r = finding.stall;
@@ -1569,10 +1762,16 @@ export class SwarmController implements SwarmSource {
 
 	/**
 	 * What still stands between the run and a finish, for swarm_finish: members with a turn in
-	 * progress, no member commit on the team branch, and no verifier report since the last one.
+	 * progress, no member work (a commit on the team branch, or files in each worker's folder), and no
+	 * verifier sign-off that covers the latest work.
 	 */
 	async finishCheck(graceMs = this.opts.finishGraceMs ?? 10_000): Promise<string[]> {
-		const unmet: string[] = [];
+		return (await this.finishGaps(graceMs)).map((u) => u.text);
+	}
+
+	/** finishCheck, with the members who can do something about each gap (none while turns run). */
+	private async finishGaps(graceMs: number): Promise<Unmet[]> {
+		const unmet: Unmet[] = [];
 		// A member that has just posted is often still ending its turn (parking): give turns in
 		// progress the grace period to settle before counting them.
 		const end = Date.now() + graceMs;
@@ -1580,48 +1779,39 @@ export class SwarmController implements SwarmSource {
 		while (settling() && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
 		const busy = [...this.members.values()].filter((m) => m.turnActive || m.queued).map((m) => `@${m.plan.id}`);
 		if (busy.length)
-			unmet.push(`${busy.join(", ")} ${busy.length === 1 ? "is" : "are"} still working (a turn is in progress).`);
+			unmet.push({
+				text: `${busy.join(", ")} ${busy.length === 1 ? "is" : "are"} still working (a turn is in progress).`,
+				who: [],
+			});
 		const verifier = this.plan.members.find((m) => m.role === "verifier")?.id;
 		// Only a verifier's result post to the coordinator is a report: status updates and questions,
 		// even ones naming a commit, are not.
 		const reports = verifier
 			? this.board.entries.filter((e) => e.from === verifier && e.kind === "result" && e.to.includes("coordinator"))
 			: [];
-		const workers = this.plan.members.some((m) => m.role === "worker" && m.workspace.kind === "worktree");
+		const workers = this.plan.members.filter((m) => m.role === "worker").map((m) => m.id);
 		if (this.noGit) {
-			// No commits to go by: each worker needs files in its folder and a handoff (a result, or a
-			// post to the verifier); the verifier a sign-off since the last handoff, with no edits since.
-			const handoffs = this.plan.members
-				.filter((m) => m.role === "worker")
-				.map((m) => {
-					const last = this.board.entries.findLast(
-						(e) => e.from === m.id && (e.kind === "result" || (verifier !== undefined && e.to.includes(verifier))),
-					);
-					if (!hasFiles(this.folderOf(m.id))) unmet.push(`@${m.id}'s folder is empty.`);
-					if (!last)
-						unmet.push(`@${m.id} has not handed off its work (a result, or a post to @${verifier ?? "coordinator"}).`);
-					return last;
-				})
-				.filter((e) => e !== undefined);
-			const latest = handoffs.reduce<BoardEntry | undefined>((a, e) => (!a || e.seq > a.seq ? e : a), undefined);
-			const signed = this.signedOff;
-			if (verifier && latest) {
-				if (!signed) unmet.push(`@${verifier} has not signed off (a post to @coordinator with kind result).`);
-				else if (signed.seq < latest.seq)
-					unmet.push(`@${verifier} has not signed off since @${latest.from}'s last handoff.`);
-				else if (signed.state !== this.workersState())
-					unmet.push(`Files in the workers' folders changed after @${verifier}'s sign-off (#${signed.seq}).`);
-			}
-		} else if (this.commit && workers) {
+			// No commits to go by: each worker needs files in its folder, and the verifier a sign-off made
+			// with those files, as they are now, in its own folder. Who handed off to whom does not matter:
+			// the sign-off covers what the run delivers.
+			for (const w of workers)
+				if (!hasFiles(this.folderOf(w))) unmet.push({ text: `@${w}'s folder is empty.`, who: [w] });
+			const gap =
+				verifier && workers.some((w) => hasFiles(this.folderOf(w))) ? this.coverageGap(verifier, reports) : undefined;
+			if (gap) unmet.push(gap);
+		} else if (this.commit && this.plan.members.some((m) => m.role === "worker" && m.workspace.kind === "worktree")) {
 			const head = await git(this.root, "rev-parse", this.branch).catch(() => this.commit);
 			if (head === this.commit) {
-				unmet.push(`No member has landed a commit on \`${this.branch}\` yet.`);
+				unmet.push({ text: `No member has landed a commit on \`${this.branch}\` yet.`, who: workers });
 			} else if (verifier && head) {
 				const gap = await this.signOffGap(verifier, reports, head);
-				if (gap) unmet.push(gap);
+				if (gap) unmet.push({ text: gap, who: [verifier] });
 			}
 		} else if (verifier && !reports.length) {
-			unmet.push(`@${verifier} has not signed off yet (a post to @coordinator with kind result).`);
+			unmet.push({
+				text: `@${verifier} has not signed off yet (a post to @coordinator with kind result).`,
+				who: [verifier],
+			});
 		}
 		return unmet;
 	}
@@ -1640,7 +1830,8 @@ export class SwarmController implements SwarmSource {
 		const reason = blocker?.trim();
 		const left = this.timeLeftMs();
 		const early = left !== undefined && !this.ending && left > this.opts.policy.warnMinutes * 60_000;
-		const unmet = this.ending ? [] : await this.finishCheck();
+		const gaps = this.ending ? [] : await this.finishGaps(this.opts.finishGraceMs ?? 10_000);
+		const unmet = gaps.map((g) => g.text);
 		// The run may have been stopped while the check waited for turns to settle.
 		if (this.ended) return { refused: "The run ended while swarm_finish was checking it. Do not call it again." };
 		const keep = () =>
@@ -1667,7 +1858,10 @@ export class SwarmController implements SwarmSource {
 			// Refused again with nothing new from members (no post, nothing landed): count it. A refusal
 			// while members work does not count, since their turns are progress.
 			const busy = unmet.some((u) => u.includes("still working"));
-			const progress = `${Math.max(0, ...[...this.members.values()].map((m) => m.lastPost ?? 0))}:${await this.teamHead()}`;
+			const progress = await this.progress();
+			// Once everyone has stopped, checkStuck takes it from here (a refusal while members work is
+			// left to wakeWhenIdle).
+			this.stuck = busy ? undefined : { progress, gaps };
 			this.refusals = {
 				progress,
 				count: busy ? 0 : this.refusals.progress === progress ? this.refusals.count + 1 : 1,

@@ -7,6 +7,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { BoardClient } from "./board/socket.ts";
 import type { BoardPage } from "./board/store.ts";
+import { filesState } from "./controller/folders.ts";
 import { bashRefusal } from "./guard.ts";
 import { inside, landsAt, toolPath } from "./paths.ts";
 import type { BoardTool, SwarmPrompts, ToolText } from "./prompts.ts";
@@ -31,6 +32,8 @@ export const ENV = {
 	branches: "PI_SWARM_BRANCHES",
 	/** "1" for a verifier in a git repository: report with each post where its last command ran. */
 	reportHead: "PI_SWARM_REPORT_HEAD",
+	/** "1" for a verifier outside git: report with each post the state of its folder after its last command. */
+	reportFolder: "PI_SWARM_REPORT_FOLDER",
 } as const;
 
 /** A tool's description, snippet and guidelines: SWARM.md's text over the built-in one. */
@@ -126,11 +129,19 @@ export default function memberExtension(pi: ExtensionAPI): void {
 	// last bash command ended. The controller credits a sign-off only to that commit, and only if the
 	// checkout is still there: a checkout moved after the tests ran (a wake, or swarm_wait handing
 	// over posts) was not tested.
+	// Outside git, the verifier reports instead the state of its own folder (every file's path and
+	// content) when its last bash command ended: a sign-off counts only if the folder still holds
+	// those files and they are the workers' files as they are.
 	let tested: string | undefined;
-	const follows = process.env[ENV.reportHead] === "1";
+	const byFolder = process.env[ENV.reportFolder] === "1";
+	const follows = process.env[ENV.reportHead] === "1" || byFolder;
 	if (follows)
 		pi.on("tool_result", (event) => {
 			if (event.toolName !== "bash") return;
+			if (byFolder) {
+				tested = filesState(process.cwd());
+				return;
+			}
 			try {
 				tested = execFileSync("git", ["rev-parse", "--verify", "-q", "HEAD^{commit}"], {
 					cwd: process.cwd(),

@@ -51,7 +51,7 @@ Your brief: {{brief}}
 
 You never change the program. Each time you are woken, or swarm_wait hands you new posts, your checkout is already at the latest commit of `{{branch}}`, detached, and the message names it. Check it in two steps there:
 
-1. Run the committed tests as they are, with the project's own test command. Never rewrite them, or the code they test, in a script of your own: that checks your copy, not the team's work.
+1. If the goal or your brief gives a command to check the work, run that command exactly as written, from the top of your checkout (your workspace), never from a subfolder: `cd tests && …` finds other tests than the user's command does. Then run the committed tests as they are, with the project's own test command. Never rewrite them, or the code they test, in a script of your own: that checks your copy, not the team's work.
 2. Check each requirement in the goal on the real program, the way a user would run it: for a command-line tool, write a small input file in $TMPDIR, run the tool on it, and compare its output with what the goal asks.
 
 If anything fails, do not sign off: post the failing case to its owner with the exact command, the expected output and the actual output. Sign off only when both steps pass: post to @{{coordinator}} with post_message kind result, naming the SHA of the commit you checked and the commands you ran. To check another commit, run `git checkout --detach <sha>`; to return to the latest, run `git checkout --detach {{branch}}` (`{{branch}}` is a branch, not a folder). Never make a branch, add a remote or push. Only a sign-off naming the latest commit, posted after you ran its tests with your checkout at it, lets the run finish.
@@ -123,12 +123,12 @@ Start on your piece now; do not wait for teammates. If you need a teammate's par
 
 Your brief: {{brief}}
 
-You never change the workers' files, and you work only in your own folder: you cannot cd into theirs. When a worker hands you work, copy the files it names, code and tests, and any project or test config they need, into your own folder unchanged and at the same relative paths (`mkdir -p <dir> && cp <their folder>/<dir>/<file> <dir>/` for a file, and `mkdir -p <parent> && cp -r <their folder>/<parent>/<dir> <parent>/` for a whole folder, such as `mkdir -p src && cp -r <their folder>/src/app src/`), then check them there in two steps:
+You never change the workers' files, and you work only in your own folder: you cannot cd into theirs. When a worker hands you work, copy every worker's whole folder into your own, unchanged, so each file keeps its path: `cp -r <their folder>/. .` once for each worker. Then check the files there in two steps, and never edit the copies:
 
-1. Run their tests as they are, with the project's own test command. Never rewrite them, or the code they test, in a script of your own: that checks your copy, not the team's work.
+1. If the goal or your brief gives a command to check the work, run that command exactly as written, from the top of your own folder, never from a subfolder: `cd tests && …` finds other tests than the user's command does. Then run their tests as they are, with the project's own test command. Never rewrite them, or the code they test, in a script of your own: that checks your copy, not the team's work.
 2. Check each requirement in the goal on the real program, the way a user would run it: for a command-line tool, write a small input file in your own folder, run the tool on it, and compare its output with what the goal asks.
 
-If anything fails, do not sign off: post the failing case to its owner with the exact command, the expected output and the actual output. Sign off only when both steps pass: post to @{{coordinator}} with post_message kind result, naming the files you checked and the commands you ran. Only a sign-off after the workers' last changes lets the run finish.
+If anything fails, do not sign off: post the failing case to its owner with the exact command, the expected output and the actual output. If two workers have different files at the same path, do not sign off: tell @{{coordinator}} which file. Sign off only when both steps pass: post to @{{coordinator}} with post_message kind result, naming the files you checked and the commands you ran. A sign-off counts only if your folder holds every worker's files as they are now, and your last command ran on them.
 
 ## wake (no git)
 
