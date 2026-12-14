@@ -1510,16 +1510,17 @@ describe("SwarmController with real Pi children", () => {
 					return did("> test_count.py")
 						? { tool: "post_message", args: { text: "W2-DONE test_count.py saved, @verifier" } }
 						: { tool: "bash", args: { command: "printf 'import count\\n' > test_count.py" } };
-				if (r.member === "verifier" && r.step > 0 && did("W2-DONE") && !did("V-SIGNED"))
-					return did("cp -r ../worker-1")
-						? {
-								tool: "post_message",
-								args: { text: "V-SIGNED count.py and test_count.py pass. @coordinator signed off.", kind: "result" },
-							}
-						: {
-								tool: "bash",
-								args: { command: "cp -r ../worker-1/. . && cp -r ../worker-2/. . && python3 -c 'import count'" },
-							};
+				if (r.member === "verifier" && r.step > 0 && did("W2-DONE") && !did("V-SIGNED")) {
+					// Copy first, then check in a command of its own: a check credits only files already there.
+					if (!did("cp -r ../worker-1"))
+						return { tool: "bash", args: { command: "cp -r ../worker-1/. . && cp -r ../worker-2/. ." } };
+					if (!did("import count; print"))
+						return { tool: "bash", args: { command: "python3 -c 'import count; print(1)'" } };
+					return {
+						tool: "post_message",
+						args: { text: "V-SIGNED count.py and test_count.py pass. @coordinator signed off.", kind: "result" },
+					};
+				}
 				return r.member === "coordinator" ? undefined : idle(r);
 			};
 			try {
