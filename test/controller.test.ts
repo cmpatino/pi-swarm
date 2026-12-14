@@ -1489,28 +1489,27 @@ describe("SwarmController with real Pi children", () => {
 			const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 5000, plan: folderTeam() });
 			hook = (r) => {
 				const seen = JSON.stringify(r.messages);
-				if (r.member === "worker-1" && r.turn === 0) {
-					if (r.step === 1)
-						return { tool: "bash", args: { command: "printf 'def count(t):\\n    return len(t)\\n' > count.py" } };
-					if (r.step === 2)
-						return { tool: "post_message", args: { text: "W1-DONE count.py is in my folder, @worker-2" } };
-				}
-				if (r.member === "worker-2" && seen.includes("W1-DONE") && !seen.includes("W2-DONE")) {
-					if (r.step === 1) return { tool: "bash", args: { command: "printf 'import count\\n' > test_count.py" } };
-					if (r.step === 2) return { tool: "post_message", args: { text: "W2-DONE test_count.py saved, @verifier" } };
-				}
-				if (r.member === "verifier" && seen.includes("W2-DONE") && !seen.includes("V-SIGNED")) {
-					if (r.step === 1)
-						return {
-							tool: "bash",
-							args: { command: "cp -r ../worker-1/. . && cp -r ../worker-2/. . && python3 -c 'import count'" },
-						};
-					if (r.step === 2)
-						return {
-							tool: "post_message",
-							args: { text: "V-SIGNED count.py and test_count.py pass. @coordinator signed off.", kind: "result" },
-						};
-				}
+				// Each does its next step by what it has done so far, not by step number: swarm_wait can hand a
+				// member new posts mid-turn, and the turn then goes on from there.
+				const did = (marker: string) => seen.includes(marker);
+				if (r.member === "worker-1" && r.step > 0 && !did("W1-DONE"))
+					return did("> count.py")
+						? { tool: "post_message", args: { text: "W1-DONE count.py is in my folder, @worker-2" } }
+						: { tool: "bash", args: { command: "printf 'def count(t):\\n    return len(t)\\n' > count.py" } };
+				if (r.member === "worker-2" && r.step > 0 && did("W1-DONE") && !did("W2-DONE"))
+					return did("> test_count.py")
+						? { tool: "post_message", args: { text: "W2-DONE test_count.py saved, @verifier" } }
+						: { tool: "bash", args: { command: "printf 'import count\\n' > test_count.py" } };
+				if (r.member === "verifier" && r.step > 0 && did("W2-DONE") && !did("V-SIGNED"))
+					return did("cp -r ../worker-1")
+						? {
+								tool: "post_message",
+								args: { text: "V-SIGNED count.py and test_count.py pass. @coordinator signed off.", kind: "result" },
+							}
+						: {
+								tool: "bash",
+								args: { command: "cp -r ../worker-1/. . && cp -r ../worker-2/. . && python3 -c 'import count'" },
+							};
 				return r.member === "coordinator" ? undefined : idle(r);
 			};
 			try {
