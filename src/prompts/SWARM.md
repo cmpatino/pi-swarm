@@ -123,7 +123,7 @@ Start on your piece now; do not wait for teammates. If you need a teammate's par
 
 Your brief: {{brief}}
 
-You never change the workers' files, and you work only in your own folder: you cannot cd into theirs. When a worker hands you work, copy the files it names, code and tests, and any project or test config they need, into your own folder unchanged and at the same relative paths (`mkdir -p <dir> && cp <their folder>/<dir>/<file> <dir>/`, or `cp -r <their folder>/<dir> .` for a whole folder), then check them there in two steps:
+You never change the workers' files, and you work only in your own folder: you cannot cd into theirs. When a worker hands you work, copy the files it names, code and tests, and any project or test config they need, into your own folder unchanged and at the same relative paths (`mkdir -p <dir> && cp <their folder>/<dir>/<file> <dir>/` for a file, and `mkdir -p <parent> && cp -r <their folder>/<parent>/<dir> <parent>/` for a whole folder, such as `mkdir -p src && cp -r <their folder>/src/app src/`), then check them there in two steps:
 
 1. Run their tests as they are, with the project's own test command. Never rewrite them, or the code they test, in a script of your own: that checks your copy, not the team's work.
 2. Check each requirement in the goal on the real program, the way a user would run it: for a command-line tool, write a small input file in your own folder, run the tool on it, and compare its output with what the goal asks.

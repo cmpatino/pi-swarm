@@ -404,7 +404,9 @@ function lstatIfAny(path: string) {
  */
 export function mkdirInside(root: string, rel: string): void {
 	let cur = root;
-	for (const part of rel.split(/[\\/]+/).filter((x) => x && x !== ".")) {
+	// A backslash separates folders only on Windows: on POSIX it is part of a name.
+	const separators = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+	for (const part of rel.split(separators).filter((x) => x && x !== ".")) {
 		if (part === "..") throw new Error(`refusing to make ${rel} outside ${root}`);
 		cur = join(cur, part);
 		const st = lstatSync(cur, { throwIfNoEntry: false });

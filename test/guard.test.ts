@@ -1,6 +1,7 @@
 // The bash guardrail, on commands Qwen3.5-9B members ran in two real runs of the README's
 // word-count example (paths adapted), and on what each rule must still allow.
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -356,12 +357,13 @@ describe("bashRefusal: the no-git verifier's flow, as its prompt describes it", 
 		const role = loadPrompts(project, {}).sections["role: verifier (no git)"]!;
 		expect(role).toContain("you cannot cd into theirs");
 		expect(role).toContain(
-			"and any project or test config they need, into your own folder unchanged and at the same relative paths (`mkdir -p <dir> && cp <their folder>/<dir>/<file> <dir>/`, or `cp -r <their folder>/<dir> .` for a whole folder)",
+			"and any project or test config they need, into your own folder unchanged and at the same relative paths (`mkdir -p <dir> && cp <their folder>/<dir>/<file> <dir>/` for a file, and `mkdir -p <parent> && cp -r <their folder>/<parent>/<dir> <parent>/` for a whole folder, such as `mkdir -p src && cp -r <their folder>/src/app src/`)",
 		);
 		// The prompt's flow, with real folders: every step is allowed.
 		for (const cmd of [
 			`mkdir -p test && cp ${join(w2, "test", "test_wordcount.py")} test/`,
 			`cp -r ${join(w1, "src")} .`,
+			`mkdir -p src && cp -r ${join(w1, "src", "wordcount")} src/`,
 			`cp ${join(w1, "pyproject.toml")} ${join(w2, "pytest.ini")} .`,
 			"python3 -m unittest discover -s test -t . -v",
 			`printf 'a b\nc d\n' > "$TMPDIR/two-lines.txt" && python3 -m src.wordcount "$TMPDIR/two-lines.txt"`,
@@ -372,5 +374,33 @@ describe("bashRefusal: the no-git verifier's flow, as its prompt describes it", 
 		// What the prompt used to say ("in their folder") is refused, and so is copying into theirs.
 		expect(refused(`cd ${w1} && python3 -m unittest -v`, folder)).toMatch(/leaves your workspace/);
 		expect(refused(`cp test/test_wordcount.py ${join(w1, "test")}/`, folder)).toMatch(/is outside/);
+	});
+
+	it("the prompt's copy recipes keep a nested folder at its path", () => {
+		const project = mkdtempSync(join(tmpdir(), "swarm-nogit-copy-"));
+		const theirs = join(project, "worker-1");
+		const own = join(project, "verifier");
+		mkdirSync(join(theirs, "src", "wordcount"), { recursive: true });
+		mkdirSync(join(theirs, "test"), { recursive: true });
+		mkdirSync(own);
+		writeFileSync(join(theirs, "src", "wordcount", "__init__.py"), "x\n");
+		writeFileSync(join(theirs, "test", "test_wordcount.py"), "t\n");
+		const role = loadPrompts(project, {}).sections["role: verifier (no git)"]!;
+		// Each recipe in the prompt, with <their folder>, <dir>, <parent> and <file> filled in.
+		const recipes = [...role.matchAll(/`(mkdir -p [^`]+)`/g)].map((m) => m[1]!);
+		expect(recipes).toHaveLength(3);
+		const fill = (r: string, vars: Record<string, string>) =>
+			r.replace(/<their folder>|<dir>|<parent>|<file>/g, (k) => vars[k]!);
+		const commands = [
+			fill(recipes[0]!, { "<their folder>": theirs, "<dir>": "test", "<file>": "test_wordcount.py" }),
+			fill(recipes[1]!, { "<their folder>": theirs, "<parent>": "src", "<dir>": "wordcount" }),
+			recipes[2]!.replace("<their folder>", theirs).replace("src/app", "src/wordcount"),
+		];
+		for (const cmd of [...commands, ...commands]) execFileSync("bash", ["-c", cmd], { cwd: own });
+		expect(readFileSync(join(own, "src", "wordcount", "__init__.py"), "utf8")).toBe("x\n");
+		expect(readFileSync(join(own, "test", "test_wordcount.py"), "utf8")).toBe("t\n");
+		// Not flattened to the top of the verifier's folder, and copied twice without nesting.
+		expect(existsSync(join(own, "wordcount"))).toBe(false);
+		expect(existsSync(join(own, "src", "wordcount", "wordcount"))).toBe(false);
 	});
 });
