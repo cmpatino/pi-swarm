@@ -400,8 +400,11 @@ describe("a coordinator that keeps calling tools in real Pi", () => {
 		// git trial 4: after a refused finish, 525 read_board calls in one turn, often with a bash
 		// sleep in between, while the members it waited for could not answer until its turn ended.
 		const waitsEnded = (results: { text: string }[]) =>
-			results.filter((x) =>
-				x.text.includes(`That is ${COORDINATOR_WAITS_PER_TURN} waits in this turn with nothing new`),
+			// (calls refused after the wait that ended the turn repeat its note)
+			results.filter(
+				(x) =>
+					!x.text.startsWith("Not run: your turn is over.") &&
+					x.text.includes(`That is ${COORDINATOR_WAITS_PER_TURN} waits in this turn with nothing new`),
 			);
 		const reads = await loop({ batch: [READ] }, {});
 		expect(reads.turn).toHaveLength(1 + COORDINATOR_WAITS_PER_TURN);

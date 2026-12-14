@@ -1486,7 +1486,7 @@ describe("SwarmController with real Pi children", () => {
 			// verifier, and the finish was refused for want of its handoff although the verifier had signed
 			// off on exactly the files the run delivered.
 			const cwd = mkdtempSync(join(tmpdir(), "swarm-norepo-"));
-			const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300, plan: folderTeam() });
+			const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 5000, plan: folderTeam() });
 			hook = (r) => {
 				const seen = JSON.stringify(r.messages);
 				if (r.member === "worker-1" && r.turn === 0) {
@@ -1522,8 +1522,9 @@ describe("SwarmController with real Pi children", () => {
 				);
 				// worker-1 posted only to worker-2.
 				expect(c.board.entries.filter((e) => e.from === "worker-1").map((e) => e.to)).toEqual([["worker-2"]]);
-				const r = (await c.finish("Done")) as RunResults;
-				expect(r.outcome).toBe("done");
+				const r = await c.finish("Done");
+				expect((r as FinishRefusal).refused).toBeUndefined();
+				expect((r as RunResults).outcome).toBe("done");
 			} finally {
 				hook = undefined;
 				await c.stop();
