@@ -4,7 +4,7 @@ A [Pi](https://github.com/earendil-works/pi) extension that splits a coding task
 
 ## Install
 
-Needs Node.js 22.19 or later and [Pi](https://github.com/earendil-works/pi) 1.8 or later (`npm i -g @earendil-works/pi-coding-agent`).
+Needs Node.js 22.19 or later and [Pi](https://github.com/earendil-works/pi) 1.9 or later (`npm i -g @earendil-works/pi-coding-agent`).
 
 ```sh
 pi install git:github.com/huggingface/pi-swarm

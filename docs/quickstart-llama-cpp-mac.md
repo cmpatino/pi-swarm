@@ -1,6 +1,6 @@
 # Quickstart: a local swarm with llama.cpp
 
-Run a small pi-swarm team on your own machine: a coordinator, two workers and a verifier, all on Qwen3.5-9B served by `llama-server`. This assumes [Pi](https://github.com/earendil-works/pi) 1.8 or later and a recent [llama.cpp](https://github.com/ggml-org/llama.cpp) are installed (`brew install llama.cpp` on a Mac). [More detail](#more-detail) covers the rest.
+Run a small pi-swarm team on your own machine: a coordinator, two workers and a verifier, all on Qwen3.5-9B served by `llama-server`. This assumes [Pi](https://github.com/earendil-works/pi) 1.9 or later and a recent [llama.cpp](https://github.com/ggml-org/llama.cpp) are installed (`brew install llama.cpp` on a Mac). [More detail](#more-detail) covers the rest.
 
 ## 1. Install pi-swarm
 
@@ -56,7 +56,7 @@ Start Pi in your project folder on the model:
 pi --provider llamacpp --model qwen3.5-9b
 ```
 
-Then type:
+On its first start Pi shows a one-time Radius intro; press Escape to close it (Enter opens Radius sign-up). Then type:
 
 ```text
 /swarm Build a tiny word-count tool in Python. One worker writes wordcount.py with a function count(text) that returns (lines, words, chars), plus a command-line entry point that prints them for a file. Another worker writes test_wordcount.py with three unittest tests for count(). Use paths relative to the project folder. A verifier then runs python3 -m unittest -v and reports whether the tests pass. Finish only after the verifier reports.

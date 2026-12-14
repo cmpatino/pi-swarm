@@ -75,11 +75,11 @@ Then install Node, llama.cpp, `jq` (used by the server check), Pi and pi-swarm:
 
 ```sh
 brew install node llama.cpp jq
-npm i -g @earendil-works/pi-coding-agent@1.8.0 --before=2026-12-06
+npm i -g @earendil-works/pi-coding-agent@1.9.1 --before=2026-12-11
 pi install git:github.com/huggingface/pi-swarm
 ```
 
-`node -v` should print v22.19.0 or later, and `pi --version` should print `1.8.0`. With nvm instead of Homebrew's Node: `nvm install 22 && nvm alias default 22`. `--before` keeps npm to versions published before that date, so a registry that refuses recent releases (`E451`) still serves every dependency. `pi install git:github.com/huggingface/pi-swarm` clones it into `~/.pi/agent/git/github.com/huggingface/pi-swarm`; `pi update` pulls the latest. Members commit their work, so set `git config --global user.name` and `user.email` if they are empty.
+`node -v` should print v22.19.0 or later, and `pi --version` should print `1.9.1`. With nvm instead of Homebrew's Node: `nvm install 22 && nvm alias default 22`. `--before` keeps npm to versions published before that date, so a registry that refuses recent releases (`E451`) still serves every dependency. `pi install git:github.com/huggingface/pi-swarm` clones it into `~/.pi/agent/git/github.com/huggingface/pi-swarm`; `pi update` pulls the latest. Members commit their work, so set `git config --global user.name` and `user.email` if they are empty.
 
 ### Check the server
 
