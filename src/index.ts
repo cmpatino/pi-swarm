@@ -11,8 +11,8 @@ import { type AutocompleteItem, Box, type Component, Markdown, Text, type TUI } 
 import { Type } from "typebox";
 import { type ControllerOptions, SwarmController } from "./controller/controller.ts";
 import { hasCommit, repoRoot } from "./controller/git.ts";
-import { parseBash } from "./guard.ts";
 import { SCENES, type Scene } from "./fixtures/gguf-peek.ts";
+import { parseBash } from "./guard.ts";
 import { formatEntry, formatPage, postedText } from "./member.ts";
 import {
 	buildPlan,
@@ -226,7 +226,22 @@ const TURN_OVER = "Not run: your turn is over.";
 export const COORDINATOR_WAITS_PER_TURN = 3;
 
 /** Words before a command that leave it the command bash runs: keywords, wrappers, assignments. */
-const BEFORE_COMMAND = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{", "time", "command", "exec", "nohup", "env"]);
+const BEFORE_COMMAND = new Set([
+	"do",
+	"then",
+	"else",
+	"elif",
+	"if",
+	"while",
+	"until",
+	"!",
+	"{",
+	"time",
+	"command",
+	"exec",
+	"nohup",
+	"env",
+]);
 
 /**
  * Whether a bash command runs `sleep` (`sleep 30`, `/bin/sleep "$DELAY"`, a loop with a sleep in it),

@@ -1,6 +1,16 @@
 // End-to-end tests of the controller with real Pi children and a scripted stub model.
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	cpSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -1601,7 +1611,9 @@ describe("SwarmController with real Pi children", () => {
 				expect(copiedAfter).toContain(
 					"This sign-off does not count: the workers' files were not all in your folder, unchanged, both before your last command started and after it ended",
 				);
-				expect(await refusal()).toContain("were not all in its folder, unchanged, both before its last command started");
+				expect(await refusal()).toContain(
+					"were not all in its folder, unchanged, both before its last command started",
+				);
 				// Its last command ran on the workers' files as they are: the sign-off counts, and notes it writes
 				// afterwards in its own folder do not change that.
 				const ok = await verify([
@@ -1710,7 +1722,11 @@ describe("SwarmController with real Pi children", () => {
 				// Review of #26: the keep-going nudge ran first each round and kept the coordinator busy, so
 				// recovery never ran. Each monitor round here is a minute later, long enough for a nudge.
 				let skew = 0;
-				const { c, notices } = await stuckRun(() => undefined, { keepGoing: true }, () => Date.now() + skew);
+				const { c, notices } = await stuckRun(
+					() => undefined,
+					{ keepGoing: true },
+					() => Date.now() + skew,
+				);
 				try {
 					await monitored(
 						c,
