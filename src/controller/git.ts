@@ -1,6 +1,6 @@
 // Git worktrees for editing workers: one checkout and branch per worker, beside the repo's
 // .pi/swarms/<id>/ folder. Cleanup removes only clean worktrees and always keeps branches.
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	accessSync,
@@ -26,6 +26,22 @@ const run = promisify(execFile);
 export async function git(cwd: string, ...args: string[]): Promise<string> {
 	const { stdout } = await run("git", args, { cwd, maxBuffer: 16 * 1024 * 1024 });
 	return stdout.trim();
+}
+
+/**
+ * The commit checked out in `cwd`, read synchronously so it can be recorded with the post that
+ * claims it; undefined when there is none or git fails.
+ */
+export function headSync(cwd: string): string | undefined {
+	try {
+		return execFileSync("git", ["rev-parse", "--verify", "-q", "HEAD^{commit}"], {
+			cwd,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+	} catch {
+		return undefined;
+	}
 }
 
 export async function repoRoot(cwd: string): Promise<string | undefined> {
@@ -404,7 +420,9 @@ function lstatIfAny(path: string) {
  */
 export function mkdirInside(root: string, rel: string): void {
 	let cur = root;
-	for (const part of rel.split(/[\\/]+/).filter((x) => x && x !== ".")) {
+	// A backslash separates folders only on Windows: on POSIX it is part of a name.
+	const separators = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+	for (const part of rel.split(separators).filter((x) => x && x !== ".")) {
 		if (part === "..") throw new Error(`refusing to make ${rel} outside ${root}`);
 		cur = join(cur, part);
 		const st = lstatSync(cur, { throwIfNoEntry: false });

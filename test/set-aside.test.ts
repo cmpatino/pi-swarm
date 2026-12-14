@@ -139,4 +139,11 @@ describe("setAside", () => {
 		mkdirInside(dir, "src/deep");
 		expect(readdirSync(join(dir, "src"))).toEqual(["deep"]);
 	});
+
+	it.skipIf(process.platform === "win32")("on POSIX a backslash is part of a folder's name, not a separator", () => {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), "swarm-aside-bs-")));
+		mkdirInside(dir, "a\\b/c");
+		expect(readdirSync(dir)).toEqual(["a\\b"]);
+		expect(readdirSync(join(dir, "a\\b"))).toEqual(["c"]);
+	});
 });

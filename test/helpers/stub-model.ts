@@ -4,7 +4,10 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-export type Step = ({ text: string } | { tool: string; args?: Record<string, unknown> }) & {
+export type Call = { tool: string; args?: Record<string, unknown> };
+
+/** A reply: text, one tool call, or several in one batch (Pi runs a batch's calls together). */
+export type Step = ({ text: string } | Call | { batch: Call[] }) & {
 	/** Hold the reply this long, to keep a turn in flight. */
 	delayMs?: number;
 };
@@ -23,6 +26,8 @@ export interface StubRequest {
 	turn: number;
 	/** Tool results since the turn's prompt. */
 	step: number;
+	/** Model replies since the turn's prompt (a batch of tool calls is one). */
+	round: number;
 	lastUser: string;
 	messages: ChatMessage[];
 }
@@ -60,6 +65,7 @@ export class StubModel {
 				const users = messages.map((m, i) => ({ m, i })).filter((x) => x.m.role === "user");
 				const lastUserIdx = users.at(-1)?.i ?? 0;
 				const step = messages.slice(lastUserIdx).filter((m) => m.role === "tool").length;
+				const round = messages.slice(lastUserIdx).filter((m) => m.role === "assistant").length;
 				const r: StubRequest = {
 					system,
 					tools: (json.tools ?? []).map((t) => ({
@@ -69,6 +75,7 @@ export class StubModel {
 					member,
 					turn: Math.max(0, users.length - 1),
 					step,
+					round,
 					lastUser: textOf(users.at(-1)?.m.content),
 					messages,
 				};
@@ -91,17 +98,16 @@ export class StubModel {
 				res.write(
 					`data: ${JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: json.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`,
 				);
-			if ("tool" in reply) {
+			if ("tool" in reply || "batch" in reply) {
+				const calls = "batch" in reply ? reply.batch : [reply];
 				chunk({
 					role: "assistant",
-					tool_calls: [
-						{
-							index: 0,
-							id: `call_${this.requests.length}`,
-							type: "function",
-							function: { name: reply.tool, arguments: JSON.stringify(reply.args ?? {}) },
-						},
-					],
+					tool_calls: calls.map((c, index) => ({
+						index,
+						id: `call_${this.requests.length}_${index}`,
+						type: "function",
+						function: { name: c.tool, arguments: JSON.stringify(c.args ?? {}) },
+					})),
 				});
 				chunk({}, "tool_calls");
 			} else {

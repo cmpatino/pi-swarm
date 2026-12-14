@@ -1,6 +1,7 @@
 // The extension each swarm member's Pi child loads (`pi --mode rpc -e src/member.ts`).
 // It gives the member three board tools, all served by the controller over a Unix socket:
 // post_message, read_board and swarm_wait (a terminating call that parks the member).
+import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -28,6 +29,8 @@ export const ENV = {
 	team: "PI_SWARM_TEAM_BRANCH",
 	/** Every member's own branch, space-separated: only its owner may move it. */
 	branches: "PI_SWARM_BRANCHES",
+	/** "1" for a verifier in a git repository: report with each post where its last command ran. */
+	reportHead: "PI_SWARM_REPORT_HEAD",
 } as const;
 
 /** A tool's description, snippet and guidelines: SWARM.md's text over the built-in one. */
@@ -64,6 +67,7 @@ export const formatPage = (page: BoardPage): string =>
 	page.entries.length ? page.entries.map(formatEntry).join("\n\n") : `No posts after #${page.last}.`;
 
 const text = (t: string) => [{ type: "text" as const, text: t }];
+const withNote = (t: string, note?: string) => (note ? `${t}\n\n${note}` : t);
 
 /**
  * Why a member's write or edit to `path` is refused, or undefined when it is allowed: members
@@ -117,6 +121,26 @@ export default function memberExtension(pi: ExtensionAPI): void {
 		const why = typeof path === "string" ? outsideWorkspace(path, process.cwd(), env[ENV.scratch]) : undefined;
 		return why ? { block: true, reason: why } : undefined;
 	});
+	// The verifier, in any git workspace (a detached checkout of its own, a worktree on its own
+	// branch, or the shared checkout), reports with each post the commit its checkout was at when its
+	// last bash command ended. The controller credits a sign-off only to that commit, and only if the
+	// checkout is still there: a checkout moved after the tests ran (a wake, or swarm_wait handing
+	// over posts) was not tested.
+	let tested: string | undefined;
+	const follows = process.env[ENV.reportHead] === "1";
+	if (follows)
+		pi.on("tool_result", (event) => {
+			if (event.toolName !== "bash") return;
+			try {
+				tested = execFileSync("git", ["rev-parse", "--verify", "-q", "HEAD^{commit}"], {
+					cwd: process.cwd(),
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "ignore"],
+				}).trim();
+			} catch {
+				tested = undefined;
+			}
+		});
 	const tools = readTools();
 	const texts = (name: BoardTool, base: ToolText) => {
 		const t = toolText(tools, name, base);
@@ -142,9 +166,16 @@ export default function memberExtension(pi: ExtensionAPI): void {
 			),
 			ref: Type.Optional(Type.Number({ description: "Post number this replies to" })),
 		}),
+		// One at a time with the member's other calls: a bash command in the same batch has ended
+		// (and `tested` says where) before the post is made.
+		executionMode: "sequential",
 		async execute(_id, params) {
-			const { entry } = await board.request<{ entry: BoardEntry }>({ op: "post", draft: params });
-			return { content: text(postedText(entry)), details: { seq: entry.seq } };
+			const { entry, note } = await board.request<{ entry: BoardEntry; note?: string }>({
+				op: "post",
+				draft: params,
+				...(follows && tested ? { tested } : {}),
+			});
+			return { content: text(withNote(postedText(entry), note)), details: { seq: entry.seq } };
 		},
 	});
 
@@ -161,12 +192,12 @@ export default function memberExtension(pi: ExtensionAPI): void {
 			limit: Type.Optional(Type.Number({ description: "At most this many posts (default 50)" })),
 		}),
 		async execute(_id, params) {
-			const { page } = await board.request<{ page: BoardPage }>({
+			const { page, note } = await board.request<{ page: BoardPage; note?: string }>({
 				op: "read",
 				since: params.after,
 				limit: params.limit,
 			});
-			return { content: text(formatPage(page)), details: { last: page.last } };
+			return { content: text(withNote(formatPage(page), note)), details: { last: page.last } };
 		},
 	});
 
@@ -184,15 +215,23 @@ export default function memberExtension(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			reason: Type.Optional(Type.String({ description: "What you are waiting for" })),
 		}),
+		// Handing over posts may move a read-only member's checkout: never while another call of the
+		// same batch runs in it. A sequential tool makes Pi run its whole batch one call at a time.
+		executionMode: "sequential",
 		async execute(_id, params) {
-			const reply = await board.request<{ parked: boolean; unread: BoardEntry[] }>({
+			const reply = await board.request<{ parked: boolean; unread: BoardEntry[]; note?: string }>({
 				op: "park",
 				reason: params.reason,
 			});
 			if (!reply.parked) {
 				// A mention landed while we were finishing: hand it over instead of parking.
 				return {
-					content: text(`New posts for you, so you are not parked:\n\n${reply.unread.map(formatEntry).join("\n\n")}`),
+					content: text(
+						withNote(
+							`New posts for you, so you are not parked:\n\n${reply.unread.map(formatEntry).join("\n\n")}`,
+							reply.note,
+						),
+					),
 					details: { parked: false },
 				};
 			}

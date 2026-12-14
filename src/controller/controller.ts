@@ -36,6 +36,7 @@ import {
 	findGit,
 	git,
 	gitWrapper,
+	headSync,
 	repoRoot,
 	setAside,
 	snapshotCommit,
@@ -155,6 +156,11 @@ export interface RunResults {
 	 * (minutesLeft), or before the work was done (unmet: what the finish check found missing).
 	 */
 	earlyFinish?: { minutesLeft?: number; unmet?: string[]; blocker: string };
+	/**
+	 * Set when the run stopped because it could not go on: why, what a finish still lacked, the
+	 * spend and budget then, and the explanation given to the user and the coordinator.
+	 */
+	cannotGoOn?: { reason: string; missing: string[]; spentUsd: number; budgetUsd?: number; explanation: string };
 	/** Subfolder mode: where members' folders were collected, what was copied, and what was not overwritten. */
 	output?: { dir: string; copied: string[]; skipped: string[]; error?: string };
 	/**
@@ -281,6 +287,14 @@ export function finishNow(timed?: { leftMs: number; warnMinutes: number }): stri
 
 const minutesOf = (ms: number) => Math.max(0, Math.round(ms / 60_000));
 
+/**
+ * Posts the coordinator may make in one turn with no member posting in between: members read them
+ * only once its turn ends, so the last one ends its turn.
+ */
+export const COORDINATOR_POSTS_PER_TURN = 5;
+/** Refused swarm_finish calls in a row, with nothing posted or landed by members between them, that end the run. */
+export const REFUSALS_WITHOUT_PROGRESS = 3;
+
 /** What swarm_finish returns when it is too early to finish. */
 export interface FinishRefusal {
 	refused: string;
@@ -290,6 +304,10 @@ export interface FinishRefusal {
 	 */
 	endTurn?: boolean;
 }
+
+/** What the coordinator's tool call returns once the run has ended because it could not go on. */
+const stuckNote = (text: string) =>
+	`${text}\n\nTell the user this in plain words, then end your turn. Do not call swarm tools again: the run is over.`;
 
 /** A member's appended system prompt, from the SWARM.md team, board and role sections. */
 export function memberPrompt(
@@ -346,6 +364,19 @@ export class SwarmController implements SwarmSource {
 	/** Counts the coordinator's turns, so a refusal repeated within one turn can end it. */
 	private coordinatorTurn = 0;
 	private lastRefusal: { turn: number; unmet: string } | undefined;
+	/** Refused finishes in a row with the same members' progress (their last post and the team head). */
+	private refusals = { progress: "", count: 0 };
+	/** The coordinator's posts in its current turn since a member last posted. */
+	private coordinatorStreak = { turn: -1, posts: 0, refused: 0 };
+	/** The explanation, once the run has ended because it could not go on (see endStuck). */
+	private stuckEnd: Promise<string> | undefined;
+	private stuckDetails: RunResults["cannotGoOn"];
+	/**
+	 * In a git repository: the commit the verifier's checkout was at when it posted each of its
+	 * results to the coordinator, by post number, and whether its last bash command ended there
+	 * (`tested`). A sign-off counts for the commit it was tested on, not the one its text names.
+	 */
+	private checkedAt = new Map<number, { at?: string; tested: boolean }>();
 	/** Subfolder mode: the verifier's last sign-off, and the workers' folders' state when it was posted. */
 	private signedOff: { seq: number; state: string } | undefined;
 	/** A finish was refused while members worked: tell the coordinator when they have all stopped. */
@@ -463,6 +494,28 @@ export class SwarmController implements SwarmSource {
 			if (this.board.entries[i]?.from === id) return this.board.entries[i];
 		}
 		return undefined;
+	}
+
+	/**
+	 * Why the verifier's reports do not sign off on `head`, or undefined when one does: a sign-off
+	 * names that commit and was posted while the verifier's checkout was at it (recorded on posting).
+	 */
+	private async signOffGap(verifier: MemberId, reports: BoardEntry[], head: string): Promise<string | undefined> {
+		for (const e of reports.slice(-20).reverse()) {
+			const rec = this.checkedAt.get(e.seq);
+			if (rec?.at === head && rec.tested && (await this.namesCommit([e], head))) return undefined;
+		}
+		const sha = head.slice(0, 7);
+		const missing = `@${verifier} has not signed off on the last commit of \`${this.branch}\` (${sha})`;
+		const last = reports.at(-1);
+		if (!last)
+			return `${missing}: a sign-off is a post to @coordinator with kind result that names ${sha}, made while its checkout is at ${sha} (each wake moves it there).`;
+		const rec = this.checkedAt.get(last.seq);
+		if (rec?.at !== head)
+			return `${missing}: its last sign-off (#${last.seq}) was posted with its checkout at ${rec?.at?.slice(0, 7) ?? "no commit"}, so it covers that commit, not ${sha}. @mention it to check ${sha}: each wake moves its checkout there.`;
+		if (!rec.tested)
+			return `${missing}: its last sign-off (#${last.seq}) was posted at ${sha}, but none of its commands ran there after its checkout moved to it, so ${sha} was not tested. @mention it to run the tests at ${sha}.`;
+		return `${missing}: its last sign-off (#${last.seq}) was made at ${sha} but must name that commit.`;
 	}
 
 	/** Whether any of these posts names `commit` (a SHA or a prefix of 7 or more hex digits of it). */
@@ -725,6 +778,8 @@ export class SwarmController implements SwarmSource {
 				TMP: scratch,
 				TEMP: scratch,
 				...this.gitPin(m, scratch),
+				// A verifier's sign-off counts only where its last command ran: it reports that commit.
+				...(m.plan.role === "verifier" && !this.noGit ? { PI_SWARM_REPORT_HEAD: "1" } : {}),
 			},
 			onEvent: (e) => {
 				if (m.generation === gen) this.onEvent(m, e);
@@ -754,26 +809,35 @@ export class SwarmController implements SwarmSource {
 
 	// ── Board traffic ────────────────────────────────────────────────────────
 
-	private handle: BoardHandler = (member, req) => {
+	private handle: BoardHandler = async (member, req) => {
 		const m = this.members.get(member);
 		if (!m) throw new Error(`@${member} is not a member of this swarm`);
 		if (req.op === "post") {
 			this.board.checkRules(member, req.draft.text ?? "");
 			const entry = this.board.postSync(member, req.draft);
 			m.posts++;
-			return { entry };
+			// From a member's session (not a test's or the controller's post): the sign-off counts only
+			// if the member's last command ended at the commit its checkout is at now.
+			const rec = this.checkedAt.get(entry.seq);
+			if (rec) rec.tested = rec.at !== undefined && req.tested === rec.at;
+			const note = await this.signOffNote(entry);
+			return note ? { entry, note } : { entry };
 		}
 		if (req.op === "read") {
 			m.reads++;
 			const since = req.since ?? this.board.cursors.get(member) ?? 0;
-			return { page: this.board.readSync(since, member, req.limit) };
+			const page = this.board.readSync(since, member, req.limit);
+			const note = page.entries.length ? await this.behindNote(m) : undefined;
+			return note ? { page, note } : { page };
 		}
-		// park: if a mention landed after the member last read, hand it over instead of parking.
+		// park: if a mention landed after the member last read, hand it over instead of parking. It
+		// is a wake within the turn: a read-only member's checkout follows the team branch, as on a wake.
 		const unread = this.board.unreadFor(member);
 		if (unread.length) {
 			const entries = this.board.entries.filter((e) => unread.includes(e.seq));
 			this.board.markRead(member, unread.at(-1)!);
-			return { parked: false, unread: entries };
+			const note = this.checkoutNote(await this.followTeam(m, `wait-${m.wakes}-`));
+			return note ? { parked: false, unread: entries, note } : { parked: false, unread: entries };
 		}
 		m.activity = req.reason ? `parked · ${req.reason}` : "parked until an @mention";
 		return { parked: true, unread: [] };
@@ -782,9 +846,13 @@ export class SwarmController implements SwarmSource {
 	private onPost(e: BoardEntry): void {
 		const author = this.members.get(e.from);
 		// A sign-off in subfolder mode speaks for the folders as they are now: later edits undo it.
-		if (author?.plan.role === "verifier" && this.noGit && e.kind === "result" && e.to.includes("coordinator"))
-			this.signedOff = { seq: e.seq, state: this.workersState() };
+		const report = author?.plan.role === "verifier" && e.kind === "result" && e.to.includes("coordinator");
+		if (report && this.noGit) this.signedOff = { seq: e.seq, state: this.workersState() };
+		// Read now, before anything else runs: the checkout the sign-off was made in.
+		else if (report && author) this.checkedAt.set(e.seq, { at: headSync(author.cwd), tested: true });
 		if (author) {
+			this.coordinatorStreak.posts = 0;
+			this.coordinatorStreak.refused = 0;
 			author.lastProgressAt = e.ts;
 			author.lastPost = e.seq;
 			author.lastPostAt = e.ts;
@@ -834,7 +902,10 @@ export class SwarmController implements SwarmSource {
 		this.coordinatorBusy = busy;
 		// A wake queued for the coordinator waits for this turn to end (pump skips it while busy).
 		if (busy) this.coordinatorTurn++;
-		else this.pump();
+		else {
+			this.pump();
+			this.endIfBudgetHeld();
+		}
 		this.emit();
 	}
 
@@ -983,12 +1054,115 @@ export class SwarmController implements SwarmSource {
 	}
 
 	/** Stop dispatching before the cap: keep room for every turn in flight plus the next one. */
-	private budgetAllows(): boolean {
+	private budgetAllows(turns = this.activeTurns() + 1): boolean {
 		const cap = this.opts.policy.budgetUsd;
 		if (!cap) return true;
 		const p = this.plan.model.price;
 		const reserve = Math.max(this.maxTurnCost, (20_000 * p.input + 2_000 * p.output) / 1e6);
-		return this.spent() + reserve * (this.activeTurns() + 1) < cap;
+		return this.spent() + reserve * turns < cap;
+	}
+
+	/**
+	 * Why no member can take another turn, or undefined while one can: none is mid-turn, and the
+	 * budget has no room for even one more turn, or (with `gone`) no worker or verifier is running.
+	 */
+	private cannotGoOn(gone = true): string | undefined {
+		if (this.ended || this.phase === "planned") return undefined;
+		const ms = [...this.members.values()];
+		if (ms.some((m) => m.turnActive)) return undefined;
+		if (!this.budgetAllows(1)) {
+			const cap = this.opts.policy.budgetUsd ?? 0;
+			return `the budget is spent ($${this.spent().toFixed(3)} of $${cap.toFixed(2)}), so no member can be woken`;
+		}
+		if (gone && !ms.some((m) => m.child && !m.child.exited && !m.stopping))
+			return "no worker or verifier is running any more, so no one can be woken";
+		return undefined;
+	}
+
+	/** The coordinator is idle and the budget holds every member: nothing can happen, so end the run. */
+	private endIfBudgetHeld(): void {
+		if (this.coordinatorBusy) return;
+		const why = this.cannotGoOn(false);
+		if (why) void this.endStuck(why);
+	}
+
+	/**
+	 * End a run that cannot go on (cannotGoOn, or finishes refused with no progress), once: stop it
+	 * and say in plain words why, what is still missing for a finish, the budget left and what the
+	 * user can do. The text goes on the board, to the user, and back to the coordinator's tool call.
+	 */
+	private endStuck(why: string): Promise<string> {
+		this.stuckEnd ??= (async () => {
+			const missing = await this.missing();
+			const cap = this.opts.policy.budgetUsd;
+			const spent = this.spent();
+			const head = this.noGit ? undefined : await this.teamHead();
+			const work = this.noGit
+				? `the members' folders are copied into swarm-output/${this.runId}/`
+				: `the team branch \`${this.branch}\`${head ? ` (at ${head.slice(0, 7)})` : ""} and the members' branches are kept`;
+			const next = [
+				...(cap && !this.budgetAllows(1) ? ["raise budgetUsd in .pi/swarm.json and start a new run"] : []),
+				missing.length
+					? "check the work yourself (run its tests and the program) before you merge it"
+					: "merge it: nothing was missing for a finish",
+			];
+			const text = [
+				`The swarm stopped because it cannot go on: ${why}.`,
+				missing.length ? `Still missing for a finish:\n${missing.map((u) => `- ${u}`).join("\n")}` : "",
+				cap
+					? `Spent $${spent.toFixed(3)} of the $${cap.toFixed(2)} budget ($${Math.max(0, cap - spent).toFixed(3)} left).`
+					: `Spent $${spent.toFixed(3)}.`,
+				`The work is not lost: ${work}. You can ${next.join(", or ")}.`,
+			]
+				.filter(Boolean)
+				.join("\n\n");
+			this.board.postSync("system", { kind: "system", to: [], text });
+			this.stuckDetails = {
+				reason: why,
+				missing,
+				spentUsd: Math.round(spent * 1e6) / 1e6,
+				...(cap ? { budgetUsd: cap } : {}),
+				explanation: text,
+			};
+			await this.stop(`Stopped: ${why}.`);
+			this.opts.onNotice?.(text);
+			return text;
+		})();
+		return this.stuckEnd;
+	}
+
+	/** What a finish needs that the run does not have yet, without waiting for turns to settle. */
+	private async missing(): Promise<string[]> {
+		return (await this.finishCheck(0)).filter((u) => !u.includes("still working"));
+	}
+
+	/**
+	 * After each attempt by the coordinator to post, sent (`failed` undefined) or refused by the
+	 * board's rules (`failed` is why): when the run cannot go on, end it; when the coordinator can
+	 * post no more in this run, or has tried COORDINATOR_POSTS_PER_TURN times in this turn with no
+	 * member posting, end its turn. Undefined when it may go on.
+	 */
+	async afterCoordinatorPost(failed?: string): Promise<{ note: string; endTurn: true } | undefined> {
+		if (this.stuckEnd) return { note: stuckNote(await this.stuckEnd), endTurn: true };
+		const why = this.cannotGoOn();
+		if (why) return { note: stuckNote(await this.endStuck(why)), endTurn: true };
+		if (this.ended) return undefined;
+		if (this.coordinatorStreak.turn !== this.coordinatorTurn)
+			this.coordinatorStreak = { turn: this.coordinatorTurn, posts: 0, refused: 0 };
+		const streak = this.coordinatorStreak;
+		const n = ++streak.posts;
+		if (failed) streak.refused++;
+		if (failed && this.board.postsLeft("coordinator") === 0)
+			return {
+				note: "You have used all of your posts for this run, so posting again cannot help. Your turn ends here. Members' posts still wake you: call swarm_finish once the verifier has signed off on the latest work.",
+				endTurn: true,
+			};
+		if (n < COORDINATOR_POSTS_PER_TURN) return undefined;
+		const refused = streak.refused ? ` (${streak.refused} of them refused by the board)` : "";
+		return {
+			note: `That is ${n} posts in this turn${refused} with no reply from a member: members read them only once your turn ends, and their replies wake you then. Your turn ends here.`,
+			endTurn: true,
+		};
 	}
 
 	private pump(): void {
@@ -1016,6 +1190,7 @@ export class SwarmController implements SwarmSource {
 						`Swarm budget reached ($${this.spent().toFixed(3)} of $${cap.toFixed(2)}); wakes are held.`,
 					);
 				}
+				this.endIfBudgetHeld();
 				return;
 			}
 			const id = this.queue.shift()!;
@@ -1042,17 +1217,58 @@ export class SwarmController implements SwarmSource {
 			...promptVars(this.plan, m.plan, m.cwd, this.branch, this.noGit, this.root),
 			...this.finishVars(),
 		});
-		const sha = latest?.head.slice(0, 7);
-		const at = !latest
-			? undefined
-			: latest.failed
-				? `Your checkout could not be moved to ${sha}, the latest commit of \`${this.branch}\` (${latest.failed}); it is still at ${latest.at?.slice(0, 7) ?? "its last commit"}. Run git checkout --detach ${this.branch} there, then the committed tests as they are and the program on a real input; a sign-off must name ${sha}.`
-				: `Your checkout is now at ${sha}, the latest commit of \`${this.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${sha}.`;
+		return [`New posts for you on the swarm board: ${which}.`, this.checkoutNote(latest), wake]
+			.filter(Boolean)
+			.join("\n\n");
+	}
+
+	/** Where a read-only member's checkout is after following the team branch, and what was kept. */
+	private checkoutNote(latest: Followed | undefined): string | undefined {
+		if (!latest) return undefined;
+		const sha = latest.head.slice(0, 7);
+		const at = latest.failed
+			? `Your checkout could not be moved to ${sha}, the latest commit of \`${this.branch}\` (${latest.failed}); it is still at ${latest.at?.slice(0, 7) ?? "its last commit"}. Run git checkout --detach ${this.branch} there, then the committed tests as they are and the program on a real input; a sign-off must name ${sha}.`
+			: `Your checkout is now at ${sha}, the latest commit of \`${this.branch}\`. Run the committed tests there as they are, and the program on a real input; a sign-off must name ${sha}.`;
 		const kept =
-			latest?.kept.length && latest.keptIn
+			latest.kept.length && latest.keptIn
 				? `Before moving it, the files you changed there and your files at paths that commit now tracks were put in ${latest.keptIn}: ${latest.kept.slice(0, 5).join(", ")}${latest.kept.length > 5 ? ` and ${latest.kept.length - 5} more` : ""}.`
 				: undefined;
-		return [`New posts for you on the swarm board: ${which}.`, at, kept, wake].filter(Boolean).join("\n\n");
+		return [at, kept].filter(Boolean).join("\n\n");
+	}
+
+	/** The team branch's latest commit, or undefined without one. */
+	private teamHead(): Promise<string | undefined> {
+		return git(this.root, "rev-parse", "--verify", "-q", `${this.branch}^{commit}`).catch(() => undefined);
+	}
+
+	/**
+	 * For a read-only member reading the board mid-turn: its checkout moves only on a wake (or a
+	 * swarm_wait that hands it posts), so say when the team branch has moved past it.
+	 */
+	private async behindNote(m: Member): Promise<string | undefined> {
+		if (m.plan.workspace.kind !== "readonly" || !m.worktree || this.noGit) return undefined;
+		const head = await this.teamHead();
+		const at = headSync(m.cwd);
+		if (!head || at === head) return undefined;
+		return `Your checkout is at ${at?.slice(0, 7) ?? "no commit"}, not at ${head.slice(0, 7)}, the latest commit of \`${this.branch}\`. To check ${head.slice(0, 7)}, run git checkout --detach ${this.branch} first; a sign-off counts only for the commit your checkout is at when you post it.`;
+	}
+
+	/**
+	 * For the verifier's sign-off (a result to the coordinator): when its checkout was not at the
+	 * team branch's latest commit, say so in the post's result. Such a sign-off does not count.
+	 */
+	private async signOffNote(e: BoardEntry): Promise<string | undefined> {
+		const rec = this.checkedAt.get(e.seq);
+		if (!rec) return undefined;
+		const at = rec.at;
+		const head = await this.teamHead();
+		if (!head) return undefined;
+		const sha = head.slice(0, 7);
+		if (at === head)
+			return rec.tested
+				? undefined
+				: `Your checkout moved to ${sha} after your last command ran, so nothing you ran tested ${sha} and this sign-off does not count. Run the committed tests and the program there now, then post your sign-off again naming ${sha}.`;
+		return `Your checkout is at ${at?.slice(0, 7) ?? "no commit"}, not at ${sha}, the latest commit of \`${this.branch}\`, so this sign-off does not count for ${sha}. Run git checkout --detach ${this.branch}, run the committed tests and the program there, and post your sign-off again naming ${sha}.`;
 	}
 
 	/**
@@ -1064,16 +1280,16 @@ export class SwarmController implements SwarmSource {
 	 * When the checkout cannot be moved, the board and the wake message say why. Undefined when there
 	 * is no commit to follow.
 	 */
-	private async followTeam(m: Member): Promise<Followed | undefined> {
+	private async followTeam(m: Member, label = `wake-${m.wakes}-`): Promise<Followed | undefined> {
 		if (m.plan.workspace.kind !== "readonly" || !m.worktree || this.noGit) return undefined;
-		const head = await git(this.root, "rev-parse", "--verify", "-q", `${this.branch}^{commit}`).catch(() => undefined);
+		const head = await this.teamHead();
 		if (!head) return undefined;
 		const at = await git(m.cwd, "rev-parse", "HEAD").catch(() => undefined);
 		if (at === head) return { head, kept: [] };
 		// A fresh folder of the controller's, outside the member's scratch: nothing it made can redirect the copies.
 		let aside: Awaited<ReturnType<typeof setAside>> = { dir: undefined, kept: [] };
 		try {
-			aside = await setAside(m.cwd, head, join(this.runDir, "kept", m.plan.id), `wake-${m.wakes}-`);
+			aside = await setAside(m.cwd, head, join(this.runDir, "kept", m.plan.id), label);
 			if (aside.error) throw new Error(`could not keep your files first: ${aside.error}`);
 			await git(m.cwd, "checkout", "-q", "--force", "--detach", head);
 			return { head, kept: aside.kept, keptIn: aside.dir };
@@ -1176,6 +1392,7 @@ export class SwarmController implements SwarmSource {
 			m.toolErrors++;
 		}
 		this.writeMembers();
+		this.endIfBudgetHeld();
 		// A post that raced with parking still gets its wake, but only after a turn that read the
 		// board: a turn that failed before reading is left to the monitor's slower retry.
 		const progressed = (this.board.cursors.get(m.plan.id) ?? 0) > m.cursorAtTurn;
@@ -1354,11 +1571,11 @@ export class SwarmController implements SwarmSource {
 	 * What still stands between the run and a finish, for swarm_finish: members with a turn in
 	 * progress, no member commit on the team branch, and no verifier report since the last one.
 	 */
-	async finishCheck(): Promise<string[]> {
+	async finishCheck(graceMs = this.opts.finishGraceMs ?? 10_000): Promise<string[]> {
 		const unmet: string[] = [];
 		// A member that has just posted is often still ending its turn (parking): give turns in
 		// progress the grace period to settle before counting them.
-		const end = Date.now() + (this.opts.finishGraceMs ?? 10_000);
+		const end = Date.now() + graceMs;
 		const settling = () => [...this.members.values()].some((m) => m.turnActive || m.queued);
 		while (settling() && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
 		const busy = [...this.members.values()].filter((m) => m.turnActive || m.queued).map((m) => `@${m.plan.id}`);
@@ -1399,10 +1616,9 @@ export class SwarmController implements SwarmSource {
 			const head = await git(this.root, "rev-parse", this.branch).catch(() => this.commit);
 			if (head === this.commit) {
 				unmet.push(`No member has landed a commit on \`${this.branch}\` yet.`);
-			} else if (verifier && head && !(await this.namesCommit(reports, head))) {
-				unmet.push(
-					`@${verifier} has not signed off on the last commit of \`${this.branch}\` (${head.slice(0, 7)}): its sign-off (a post to @coordinator with kind result) must name that commit.`,
-				);
+			} else if (verifier && head) {
+				const gap = await this.signOffGap(verifier, reports, head);
+				if (gap) unmet.push(gap);
 			}
 		} else if (verifier && !reports.length) {
 			unmet.push(`@${verifier} has not signed off yet (a post to @coordinator with kind result).`);
@@ -1448,6 +1664,20 @@ export class SwarmController implements SwarmSource {
 				};
 			}
 			const key = unmet.join(" ");
+			// Refused again with nothing new from members (no post, nothing landed): count it. A refusal
+			// while members work does not count, since their turns are progress.
+			const busy = unmet.some((u) => u.includes("still working"));
+			const progress = `${Math.max(0, ...[...this.members.values()].map((m) => m.lastPost ?? 0))}:${await this.teamHead()}`;
+			this.refusals = {
+				progress,
+				count: busy ? 0 : this.refusals.progress === progress ? this.refusals.count + 1 : 1,
+			};
+			const why =
+				this.cannotGoOn() ??
+				(this.refusals.count >= REFUSALS_WITHOUT_PROGRESS
+					? `swarm_finish was refused ${this.refusals.count} times in a row, and no member posted or landed anything in between`
+					: undefined);
+			if (why) return { refused: stuckNote(await this.endStuck(why)), endTurn: true };
 			if (this.lastRefusal?.turn === this.coordinatorTurn && this.lastRefusal.unmet === key) {
 				return {
 					refused: `swarm_finish refused again, and nothing has changed: ${key} Your turn ends here. Members' posts to you will wake you; finish once they have landed and the verifier has reported. ${blockerHint}`,
@@ -1625,6 +1855,7 @@ export class SwarmController implements SwarmSource {
 			...(model.pin ? { pin: model.pin } : {}),
 			outcome,
 			...(summary ? { summary } : {}),
+			...(this.stuckDetails ? { cannotGoOn: this.stuckDetails } : {}),
 			startedAt: new Date(this.startedAt).toISOString(),
 			endedAt: new Date(end).toISOString(),
 			wallMs: end - this.startedAt,

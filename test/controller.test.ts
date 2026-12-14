@@ -4,7 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { type FinishRefusal, type RunResults, SwarmController } from "../src/controller/controller.ts";
+import {
+	COORDINATOR_POSTS_PER_TURN,
+	type FinishRefusal,
+	type RunResults,
+	SwarmController,
+} from "../src/controller/controller.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -80,9 +85,19 @@ function land(c: SwarmController, cwd: string, report = true): string {
 	const head = g("rev-parse", c.branch);
 	const commit = g("commit-tree", `${head}^{tree}`, "-p", head, "-m", "landed");
 	g("update-ref", `refs/heads/${c.branch}`, commit);
-	if (report)
-		c.board.postSync("verifier", { text: `Verified ${commit.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
+	if (report) signOff(c, commit);
 	return commit;
+}
+
+/** The verifier's checkout moves to `commit` (as a wake does), then it reports `text` from there. */
+function signOff(
+	c: SwarmController,
+	commit: string,
+	text = `Verified ${commit.slice(0, 7)}. @coordinator signed off.`,
+) {
+	const vwt = join(c.runDir, "worktrees", "verifier");
+	execFileSync("git", ["checkout", "-q", "--force", "--detach", commit], { cwd: vwt, stdio: "pipe" });
+	return c.board.postSync("verifier", { text, kind: "result" });
 }
 
 /** Land a commit adding `path` on `branch`, built in a private index (no checkout holds the branch). */
@@ -539,6 +554,200 @@ describe("SwarmController with real Pi children", () => {
 						e.text.startsWith(`@verifier's checkout could not follow \`${c.branch}\` to ${landed.slice(0, 7)}: `),
 				),
 			).toBe(true);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("a handoff the verifier gets through swarm_wait mid-turn moves its checkout; a sign-off counts for the commit it was made at", async () => {
+		const cwd = repo();
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300 });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const vwt = join(c.runDir, "worktrees", "verifier");
+		const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+		const resultAt = (step: number) =>
+			JSON.stringify(
+				mine()
+					.find((r) => r.member === "verifier" && r.turn === 0 && r.step === step)
+					?.messages.at(-1),
+			);
+		let b = "";
+		let d = "";
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier" || r.turn !== 0) return undefined;
+			switch (r.step) {
+				case 0:
+					return { tool: "read_board" };
+				case 1:
+					// worker-1 lands B and hands it off while the verifier is still in its first turn.
+					b = landFile(cwd, c.branch, "b.py", "b\n");
+					c.board.postSync("worker-1", { text: `Landed ${b.slice(0, 7)}, @verifier please check` });
+					return { tool: "swarm_wait" };
+				case 2:
+					// It runs something at B, then signs off on B.
+					return { tool: "bash", args: { command: "cat b.py" } };
+				case 3:
+					return {
+						tool: "post_message",
+						args: { text: `Checked ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
+					};
+				case 4:
+					// D lands; the verifier reads about it but its checkout stays at B.
+					d = landFile(cwd, c.branch, "d.py", "d\n");
+					c.board.postSync("worker-1", { text: `@coordinator landed ${d.slice(0, 7)} too` });
+					return { tool: "read_board" };
+				case 5:
+					return {
+						tool: "post_message",
+						args: { text: `Checked ${d.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
+					};
+				default:
+					return { tool: "swarm_wait" };
+			}
+		};
+		try {
+			await c.start();
+			await until(() => mine().some((r) => r.member === "verifier" && r.step === 6), 30_000, "verifier's last step");
+			// The same-turn handoff moved the checkout to B and said so.
+			expect(resultAt(2)).toContain("not parked");
+			expect(resultAt(2)).toContain(`Your checkout is now at ${b.slice(0, 7)}, the latest commit of`);
+			expect(c.snapshot().members.find((m) => m.id === "verifier")!.wakes).toBe(1);
+			// Its sign-off was made at the team head, after a command ran there: nothing to add.
+			expect(resultAt(4)).not.toContain("does not count");
+			// Reading about D mid-turn says the checkout is behind; a sign-off naming D from B does not count.
+			expect(resultAt(5)).toContain(`Your checkout is at ${b.slice(0, 7)}, not at ${d.slice(0, 7)}`);
+			expect(resultAt(6)).toContain(`so this sign-off does not count for ${d.slice(0, 7)}`);
+			expect(g(vwt, "rev-parse", "HEAD")).toBe(b);
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			const r = (await c.finish("Verified")) as FinishRefusal;
+			expect(r.refused).toContain(
+				`was posted with its checkout at ${b.slice(0, 7)}, so it covers that commit, not ${d.slice(0, 7)}`,
+			);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("a refresh never runs during the verifier's other calls, and a sign-off is credited only to a commit it tested", async () => {
+		// From review: with Pi running a batch's calls together, swarm_wait moved the checkout to B
+		// while a bash in the same batch was testing A, the bash then read B's HEAD, and a sign-off on B
+		// passed although B's test fails.
+		const cwd = repo();
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300 });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const vwt = join(c.runDir, "worktrees", "verifier");
+		const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+		const test = "sh test.sh && echo TEST-PASSED || echo TEST-FAILED; sleep 1; echo HEAD=$(git rev-parse HEAD)";
+		let a = "";
+		let b = "";
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			if (r.turn === 0) return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.turn !== 1) return { tool: "swarm_wait" };
+			switch (r.round) {
+				case 0:
+					return { tool: "read_board" };
+				case 1:
+					// B, whose test fails, lands and is handed off; in one batch the verifier tests A and waits.
+					b = landFile(cwd, c.branch, "test.sh", "exit 1\n");
+					c.board.postSync("worker-1", { text: `Landed ${b.slice(0, 7)}, @verifier please check` });
+					return { batch: [{ tool: "bash", args: { command: test } }, { tool: "swarm_wait" }] };
+				case 2:
+					return {
+						tool: "post_message",
+						args: { text: `Tests pass on ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
+					};
+				default:
+					return { tool: "swarm_wait" };
+			}
+		};
+		try {
+			await c.start();
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			// A, whose test passes, lands; the verifier is woken at A.
+			a = landFile(cwd, c.branch, "test.sh", "exit 0\n");
+			c.board.postSync("worker-1", { text: `Landed ${a.slice(0, 7)}, @verifier please check` });
+			const verifier = (round: number) =>
+				mine().find((r) => r.member === "verifier" && r.turn === 1 && r.round === round);
+			await until(() => verifier(3) !== undefined, 30_000, "the verifier's sign-off");
+			const batch = JSON.stringify(verifier(2)?.messages.slice(-2));
+			// The bash ran to its end at A: its test passed there and it read A's HEAD, not B's.
+			expect(batch).toContain("TEST-PASSED");
+			expect(batch).toContain(`HEAD=${a}`);
+			expect(batch).not.toContain(`HEAD=${b}`);
+			// Then swarm_wait moved the checkout to B, and said so.
+			expect(batch).toContain(`Your checkout is now at ${b.slice(0, 7)}`);
+			expect(g(vwt, "rev-parse", "HEAD")).toBe(b);
+			// Signing off on B without running anything there is not credited, and the verifier is told.
+			expect(JSON.stringify(verifier(3)?.messages.at(-1))).toContain(
+				`Your checkout moved to ${b.slice(0, 7)} after your last command ran`,
+			);
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked again");
+			const r = (await c.finish("Verified")) as FinishRefusal;
+			expect(r.refused).toContain(
+				`none of its commands ran there after its checkout moved to it, so ${b.slice(0, 7)} was not tested`,
+			);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("a verifier with a worktree of its own signs off on the head it tested there, and the run finishes", async () => {
+		const cwd = repo();
+		const p = plan();
+		p.members = p.members.map((m) =>
+			m.id === "verifier" ? { ...m, workspace: { kind: "worktree", branch: "swarm/verifier" } } : m,
+		);
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300, plan: p });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		let b = "";
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			if (r.turn !== 1) return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			switch (r.round) {
+				case 0:
+					return { tool: "read_board" };
+				case 1:
+					// Bring its own branch up to the team head, and run the test there.
+					return {
+						tool: "bash",
+						args: {
+							command:
+								'git merge -q --ff-only "$PI_SWARM_TEAM_BRANCH" && sh test.sh && echo B_TEST_PASS; echo HEAD=$(git rev-parse HEAD)',
+						},
+					};
+				case 2:
+					return {
+						tool: "post_message",
+						args: { text: `Tests pass on ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
+					};
+				default:
+					return { tool: "swarm_wait" };
+			}
+		};
+		try {
+			await c.start();
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			b = landFile(cwd, c.branch, "test.sh", "exit 0\n");
+			c.board.postSync("worker-1", { text: `Landed ${b.slice(0, 7)}, @verifier please check` });
+			const verifier = (round: number) =>
+				mine().find((r) => r.member === "verifier" && r.turn === 1 && r.round === round);
+			await until(() => verifier(3) !== undefined, 30_000, "the verifier's sign-off");
+			const ran = JSON.stringify(verifier(2)?.messages.at(-1));
+			expect(ran).toContain("B_TEST_PASS");
+			expect(ran).toContain(`HEAD=${b}`);
+			expect(JSON.stringify(verifier(3)?.messages.at(-1))).not.toContain("does not count");
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked again");
+			expect(((await c.finish("Verified")) as RunResults).outcome).toBe("done");
 		} finally {
 			hook = undefined;
 			await c.stop();
@@ -1082,16 +1291,29 @@ describe("SwarmController with real Pi children", () => {
 			// A commit without a report since.
 			const a = land(c, cwd, false);
 			const unverified = (await c.finish("All landed and verified")) as FinishRefusal;
-			expect(unverified.refused).toMatch(/@verifier has not signed off on the last commit .* must name that commit/);
+			expect(unverified.refused).toContain(
+				`@verifier has not signed off on the last commit of \`${c.branch}\` (${a.slice(0, 7)}): a sign-off is a post to @coordinator with kind result that names ${a.slice(0, 7)}, made while its checkout is at ${a.slice(0, 7)}`,
+			);
 			// A report on commit A does not cover commit B, landed after it; nor do posts that are not reports.
-			c.board.postSync("verifier", { text: `Checked ${a.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
+			signOff(c, a, `Checked ${a.slice(0, 7)}. @coordinator signed off.`);
 			const b = land(c, cwd, false);
 			c.board.postSync("verifier", { text: `@worker-1 is ${b.slice(0, 7)} ready for me?` });
 			c.board.postSync("verifier", { text: "@coordinator still checking, all good so far" });
 			// A status or question to the coordinator naming the latest commit is not a sign-off either.
 			c.board.postSync("verifier", { text: `@coordinator should I test ${b.slice(0, 7)} on big files too?` });
 			expect(((await c.finish("Verified")) as FinishRefusal).refused).toContain(b.slice(0, 7));
+			// A sign-off that names B, made from a checkout still at A, covers A (as in a real run, where
+			// the verifier signed off on a commit it had checked out itself).
 			c.board.postSync("verifier", { text: `Checked ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" });
+			expect(((await c.finish("Verified")) as FinishRefusal).refused).toMatch(
+				new RegExp(
+					`its last sign-off \\(#\\d+\\) was posted with its checkout at ${a.slice(0, 7)}, so it covers that commit, not ${b.slice(0, 7)}`,
+				),
+			);
+			// Made at B but naming no commit: refused too.
+			signOff(c, b, "@coordinator all checked, signed off.");
+			expect(((await c.finish("Verified")) as FinishRefusal).refused).toContain("was made at");
+			signOff(c, b, `Checked ${b.slice(0, 7)}. @coordinator signed off.`);
 			expect(((await c.finish("Verified")) as RunResults).outcome).toBe("done");
 		} finally {
 			await c.stop();
@@ -1389,6 +1611,184 @@ describe("SwarmController with real Pi children", () => {
 				await expect(c.start()).rejects.toThrow(/A shared checkout needs a commit/);
 				expect(refs(cwd)).toEqual([]);
 			} finally {
+				await c.stop();
+			}
+		}, 90_000);
+	});
+
+	describe("a run that cannot go on ends instead of looping", () => {
+		// What a parked member does when woken: read the board and park again, without signing off.
+		const idle = (r: Parameters<Script>[0]) => (r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" });
+		const allParked = (c: SwarmController) => parked(c, "worker-1") && parked(c, "verifier");
+		const results = (c: SwarmController) => JSON.parse(readFileSync(join(c.board.dir, "results.json"), "utf8"));
+
+		it("the budget holds the verifier: the coordinator's next post ends the run and says why", async () => {
+			// The real run: a commit landed with no sign-off on it, the budget then held the verifier's
+			// wakes, and the coordinator, mid-turn, kept posting to it.
+			const cwd = repo();
+			const session = { costUsd: 0 };
+			const notices: string[] = [];
+			const c = controller(cwd, { budgetUsd: 1 }, [], undefined, () => ({ ...ZERO_USAGE, costUsd: session.costUsd }), {
+				finishGraceMs: 300,
+				onNotice: (m) => notices.push(m),
+			});
+			hook = (r) => (r.member === "coordinator" ? undefined : idle(r));
+			try {
+				await c.start();
+				await until(() => allParked(c), 30_000, "members parked");
+				const head = land(c, cwd, false);
+				c.setCoordinatorBusy(true);
+				const first = (await c.finish("Verified")) as FinishRefusal;
+				expect(first.refused).toMatch(/^swarm_finish refused: the work is not done yet/);
+				expect(c.snapshot().phase).toBe("running");
+				// The coordinator's turn has used up the budget.
+				session.costUsd = 0.999;
+				const wakes = c.snapshot().members.find((m) => m.id === "verifier")!.wakes;
+				c.post({ text: `@verifier please sign off on ${head.slice(0, 7)}` });
+				const after = await c.afterCoordinatorPost();
+				expect(after?.endTurn).toBe(true);
+				const note = after!.note;
+				expect(note).toContain("The swarm stopped because it cannot go on: the budget is spent ($");
+				expect(note).toContain(
+					`- @verifier has not signed off on the last commit of \`${c.branch}\` (${head.slice(0, 7)})`,
+				);
+				expect(note).toMatch(/Spent \$\d+\.\d{3} of the \$1\.00 budget \(\$\d+\.\d{3} left\)\./);
+				expect(note).toContain(`the team branch \`${c.branch}\` (at ${head.slice(0, 7)})`);
+				expect(note).toContain("raise budgetUsd in .pi/swarm.json and start a new run");
+				expect(note).toContain("Tell the user this in plain words, then end your turn.");
+				expect(c.snapshot().phase).toBe("stopped");
+				expect(results(c)).toMatchObject({ outcome: "stopped" });
+				expect(results(c).summary).toMatch(/^Stopped: the budget is spent/);
+				// results.json keeps the whole explanation, and what was missing, for later.
+				expect(results(c).cannotGoOn).toEqual({
+					reason: expect.stringMatching(/^the budget is spent/),
+					missing: [expect.stringContaining(`@verifier has not signed off on the last commit of \`${c.branch}\``)],
+					spentUsd: expect.any(Number),
+					budgetUsd: 1,
+					explanation: note.split("\n\nTell the user")[0],
+				});
+				// The user is told directly, and the board says the same.
+				expect(notices.at(-1)).toBe(note.split("\n\nTell the user")[0]);
+				expect(c.board.entries.some((e) => e.from === "system" && e.text.startsWith("The swarm stopped"))).toBe(true);
+				// Nobody was woken, and a further post or finish gets the same answer.
+				expect(c.snapshot().members.find((m) => m.id === "verifier")!.wakes).toBe(wakes);
+				expect((await c.afterCoordinatorPost())?.note).toBe(note);
+			} finally {
+				hook = undefined;
+				await c.stop();
+			}
+		}, 90_000);
+
+		it("a refused swarm_finish ends the run when no member can be woken, and so does the coordinator's turn ending", async () => {
+			for (const how of ["finish", "turn end"] as const) {
+				const cwd = repo();
+				const session = { costUsd: 0 };
+				const notices: string[] = [];
+				const c = controller(
+					cwd,
+					{ budgetUsd: 1 },
+					[],
+					undefined,
+					() => ({ ...ZERO_USAGE, costUsd: session.costUsd }),
+					{
+						finishGraceMs: 300,
+						onNotice: (m) => notices.push(m),
+					},
+				);
+				hook = (r) => (r.member === "coordinator" ? undefined : idle(r));
+				try {
+					await c.start();
+					await until(() => allParked(c), 30_000, "members parked");
+					land(c, cwd, false);
+					c.setCoordinatorBusy(true);
+					session.costUsd = 0.999;
+					if (how === "finish") {
+						const r = (await c.finish("Verified")) as FinishRefusal;
+						expect(r.endTurn).toBe(true);
+						expect(r.refused).toContain("The swarm stopped because it cannot go on: the budget is spent");
+					} else {
+						c.setCoordinatorBusy(false);
+						await until(() => c.snapshot().phase === "stopped", 10_000, "stopped");
+					}
+					expect(notices.at(-1)).toContain("Still missing for a finish:");
+				} finally {
+					hook = undefined;
+					await c.stop();
+				}
+			}
+		}, 120_000);
+
+		it("swarm_finish refused three times with nothing new from members ends the run", async () => {
+			const cwd = repo();
+			const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300 });
+			hook = (r) => (r.member === "coordinator" ? undefined : idle(r));
+			try {
+				await c.start();
+				await until(() => allParked(c), 30_000, "members parked");
+				land(c, cwd, false);
+				// One refusal per coordinator turn, as when keep-going nudges wake it.
+				const refuse = async () => {
+					c.setCoordinatorBusy(true);
+					const r = (await c.finish("Verified")) as FinishRefusal;
+					c.setCoordinatorBusy(false);
+					return r;
+				};
+				expect((await refuse()).endTurn).toBeUndefined();
+				expect((await refuse()).endTurn).toBeUndefined();
+				// A member's post is progress: the count starts again.
+				c.board.postSync("verifier", { text: "@coordinator still checking" });
+				expect((await refuse()).endTurn).toBeUndefined();
+				expect((await refuse()).endTurn).toBeUndefined();
+				expect(c.snapshot().phase).toBe("running");
+				const last = await refuse();
+				expect(last.endTurn).toBe(true);
+				expect(last.refused).toContain(
+					"The swarm stopped because it cannot go on: swarm_finish was refused 3 times in a row, and no member posted or landed anything in between.",
+				);
+				expect(last.refused).toContain("check the work yourself (run its tests and the program) before you merge it");
+				expect(last.refused).not.toContain("budget");
+				expect(c.snapshot().phase).toBe("stopped");
+			} finally {
+				hook = undefined;
+				await c.stop();
+			}
+		}, 90_000);
+
+		it(`the coordinator's ${COORDINATOR_POSTS_PER_TURN}th post in a turn with no reply ends its turn`, async () => {
+			const cwd = repo();
+			const c = controller(cwd, { maxActiveTurns: 1 });
+			hook = (r) => (r.member === "coordinator" ? undefined : idle(r));
+			try {
+				await c.start();
+				await until(() => allParked(c), 30_000, "members parked");
+				c.setCoordinatorBusy(true);
+				const post = async (text: string) => {
+					c.post({ text });
+					return c.afterCoordinatorPost();
+				};
+				for (let i = 1; i < COORDINATOR_POSTS_PER_TURN; i++) expect(await post(`Waiting... ${i}`)).toBeUndefined();
+				// A member's post starts the count again.
+				c.board.postSync("worker-1", { text: "@coordinator on it" });
+				for (let i = 1; i < COORDINATOR_POSTS_PER_TURN; i++)
+					expect(await post(`@verifier sign off ${i}`)).toBeUndefined();
+				const last = await post("@verifier please sign off now");
+				expect(last).toEqual({
+					note: `That is ${COORDINATOR_POSTS_PER_TURN} posts in this turn with no reply from a member: members read them only once your turn ends, and their replies wake you then. Your turn ends here.`,
+					endTurn: true,
+				});
+				// The run goes on; a new turn starts a new count.
+				expect(c.snapshot().phase).toBe("running");
+				c.setCoordinatorBusy(false);
+				c.setCoordinatorBusy(true);
+				expect(await post("one more")).toBeUndefined();
+				// Posts the board refused count too, and the note says so.
+				for (let i = 2; i < COORDINATOR_POSTS_PER_TURN; i++)
+					expect(await c.afterCoordinatorPost("Post not sent: wait 3s")).toBeUndefined();
+				expect((await c.afterCoordinatorPost("Post not sent: wait 3s"))?.note).toContain(
+					`That is ${COORDINATOR_POSTS_PER_TURN} posts in this turn (${COORDINATOR_POSTS_PER_TURN - 1} of them refused by the board)`,
+				);
+			} finally {
+				hook = undefined;
 				await c.stop();
 			}
 		}, 90_000);
