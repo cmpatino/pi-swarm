@@ -174,7 +174,7 @@ function fakePi() {
 			renderFns.set(type, fn);
 		},
 		registerEntryRenderer: (type: string) => renderers.add(type),
-		// Like Pi 1.8's sendCustomMessage: a message sent while a tool call runs is held until it ends.
+		// Like Pi's sendCustomMessage: a message sent while a tool call runs is held until it ends.
 		sendMessage: (m: Message) => (toolRunning ? held : messages).push(m),
 		sendUserMessage: (t: string) => userMessages.push(t),
 		appendEntry: (type: string) => entries.push(type),
