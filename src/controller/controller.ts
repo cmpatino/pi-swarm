@@ -373,10 +373,10 @@ export class SwarmController implements SwarmSource {
 	private stuckDetails: RunResults["cannotGoOn"];
 	/**
 	 * In a git repository: the commit the verifier's checkout was at when it posted each of its
-	 * results to the coordinator, by post number. A sign-off counts for the commit it was tested on,
-	 * not the one its text names.
+	 * results to the coordinator, by post number, and whether its last bash command ended there
+	 * (`tested`). A sign-off counts for the commit it was tested on, not the one its text names.
 	 */
-	private checkedAt = new Map<number, string | undefined>();
+	private checkedAt = new Map<number, { at?: string; tested: boolean }>();
 	/** Subfolder mode: the verifier's last sign-off, and the workers' folders' state when it was posted. */
 	private signedOff: { seq: number; state: string } | undefined;
 	/** A finish was refused while members worked: tell the coordinator when they have all stopped. */
@@ -501,16 +501,20 @@ export class SwarmController implements SwarmSource {
 	 * names that commit and was posted while the verifier's checkout was at it (recorded on posting).
 	 */
 	private async signOffGap(verifier: MemberId, reports: BoardEntry[], head: string): Promise<string | undefined> {
-		for (const e of reports.slice(-20).reverse())
-			if (this.checkedAt.get(e.seq) === head && (await this.namesCommit([e], head))) return undefined;
+		for (const e of reports.slice(-20).reverse()) {
+			const rec = this.checkedAt.get(e.seq);
+			if (rec?.at === head && rec.tested && (await this.namesCommit([e], head))) return undefined;
+		}
 		const sha = head.slice(0, 7);
 		const missing = `@${verifier} has not signed off on the last commit of \`${this.branch}\` (${sha})`;
 		const last = reports.at(-1);
 		if (!last)
 			return `${missing}: a sign-off is a post to @coordinator with kind result that names ${sha}, made while its checkout is at ${sha} (each wake moves it there).`;
-		const at = this.checkedAt.get(last.seq);
-		if (at !== head)
-			return `${missing}: its last sign-off (#${last.seq}) was posted with its checkout at ${at?.slice(0, 7) ?? "no commit"}, so it covers that commit, not ${sha}. @mention it to check ${sha}: each wake moves its checkout there.`;
+		const rec = this.checkedAt.get(last.seq);
+		if (rec?.at !== head)
+			return `${missing}: its last sign-off (#${last.seq}) was posted with its checkout at ${rec?.at?.slice(0, 7) ?? "no commit"}, so it covers that commit, not ${sha}. @mention it to check ${sha}: each wake moves its checkout there.`;
+		if (!rec.tested)
+			return `${missing}: its last sign-off (#${last.seq}) was posted at ${sha}, but none of its commands ran there after its checkout moved to it, so ${sha} was not tested. @mention it to run the tests at ${sha}.`;
 		return `${missing}: its last sign-off (#${last.seq}) was made at ${sha} but must name that commit.`;
 	}
 
@@ -810,6 +814,10 @@ export class SwarmController implements SwarmSource {
 			this.board.checkRules(member, req.draft.text ?? "");
 			const entry = this.board.postSync(member, req.draft);
 			m.posts++;
+			// From a member's session (not a test's or the controller's post): the sign-off counts only
+			// if the member's last command ended at the commit its checkout is at now.
+			const rec = this.checkedAt.get(entry.seq);
+			if (rec) rec.tested = rec.at !== undefined && req.tested === rec.at;
 			const note = await this.signOffNote(entry);
 			return note ? { entry, note } : { entry };
 		}
@@ -839,7 +847,7 @@ export class SwarmController implements SwarmSource {
 		const report = author?.plan.role === "verifier" && e.kind === "result" && e.to.includes("coordinator");
 		if (report && this.noGit) this.signedOff = { seq: e.seq, state: this.workersState() };
 		// Read now, before anything else runs: the checkout the sign-off was made in.
-		else if (report && author) this.checkedAt.set(e.seq, headSync(author.cwd));
+		else if (report && author) this.checkedAt.set(e.seq, { at: headSync(author.cwd), tested: true });
 		if (author) {
 			this.coordinatorStreak.posts = 0;
 			this.coordinatorStreak.refused = 0;
@@ -1248,11 +1256,16 @@ export class SwarmController implements SwarmSource {
 	 * team branch's latest commit, say so in the post's result. Such a sign-off does not count.
 	 */
 	private async signOffNote(e: BoardEntry): Promise<string | undefined> {
-		if (!this.checkedAt.has(e.seq)) return undefined;
-		const at = this.checkedAt.get(e.seq);
+		const rec = this.checkedAt.get(e.seq);
+		if (!rec) return undefined;
+		const at = rec.at;
 		const head = await this.teamHead();
-		if (!head || at === head) return undefined;
+		if (!head) return undefined;
 		const sha = head.slice(0, 7);
+		if (at === head)
+			return rec.tested
+				? undefined
+				: `Your checkout moved to ${sha} after your last command ran, so nothing you ran tested ${sha} and this sign-off does not count. Run the committed tests and the program there now, then post your sign-off again naming ${sha}.`;
 		return `Your checkout is at ${at?.slice(0, 7) ?? "no commit"}, not at ${sha}, the latest commit of \`${this.branch}\`, so this sign-off does not count for ${sha}. Run git checkout --detach ${this.branch}, run the committed tests and the program there, and post your sign-off again naming ${sha}.`;
 	}
 

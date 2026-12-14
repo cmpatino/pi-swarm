@@ -587,16 +587,19 @@ describe("SwarmController with real Pi children", () => {
 					c.board.postSync("worker-1", { text: `Landed ${b.slice(0, 7)}, @verifier please check` });
 					return { tool: "swarm_wait" };
 				case 2:
+					// It runs something at B, then signs off on B.
+					return { tool: "bash", args: { command: "cat b.py" } };
+				case 3:
 					return {
 						tool: "post_message",
 						args: { text: `Checked ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
 					};
-				case 3:
+				case 4:
 					// D lands; the verifier reads about it but its checkout stays at B.
 					d = landFile(cwd, c.branch, "d.py", "d\n");
 					c.board.postSync("worker-1", { text: `@coordinator landed ${d.slice(0, 7)} too` });
 					return { tool: "read_board" };
-				case 4:
+				case 5:
 					return {
 						tool: "post_message",
 						args: { text: `Checked ${d.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
@@ -607,21 +610,88 @@ describe("SwarmController with real Pi children", () => {
 		};
 		try {
 			await c.start();
-			await until(() => mine().some((r) => r.member === "verifier" && r.step === 5), 30_000, "verifier's last step");
+			await until(() => mine().some((r) => r.member === "verifier" && r.step === 6), 30_000, "verifier's last step");
 			// The same-turn handoff moved the checkout to B and said so.
 			expect(resultAt(2)).toContain("not parked");
 			expect(resultAt(2)).toContain(`Your checkout is now at ${b.slice(0, 7)}, the latest commit of`);
 			expect(c.snapshot().members.find((m) => m.id === "verifier")!.wakes).toBe(1);
-			// Its sign-off was made at the team head: nothing to add.
-			expect(resultAt(3)).not.toContain("does not count");
+			// Its sign-off was made at the team head, after a command ran there: nothing to add.
+			expect(resultAt(4)).not.toContain("does not count");
 			// Reading about D mid-turn says the checkout is behind; a sign-off naming D from B does not count.
-			expect(resultAt(4)).toContain(`Your checkout is at ${b.slice(0, 7)}, not at ${d.slice(0, 7)}`);
-			expect(resultAt(5)).toContain(`so this sign-off does not count for ${d.slice(0, 7)}`);
+			expect(resultAt(5)).toContain(`Your checkout is at ${b.slice(0, 7)}, not at ${d.slice(0, 7)}`);
+			expect(resultAt(6)).toContain(`so this sign-off does not count for ${d.slice(0, 7)}`);
 			expect(g(vwt, "rev-parse", "HEAD")).toBe(b);
 			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
 			const r = (await c.finish("Verified")) as FinishRefusal;
 			expect(r.refused).toContain(
 				`was posted with its checkout at ${b.slice(0, 7)}, so it covers that commit, not ${d.slice(0, 7)}`,
+			);
+		} finally {
+			hook = undefined;
+			await c.stop();
+		}
+	}, 90_000);
+
+	it("a refresh never runs during the verifier's other calls, and a sign-off is credited only to a commit it tested", async () => {
+		// From review: with Pi running a batch's calls together, swarm_wait moved the checkout to B
+		// while a bash in the same batch was testing A, the bash then read B's HEAD, and a sign-off on B
+		// passed although B's test fails.
+		const cwd = repo();
+		const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300 });
+		const from = stub.requests.length;
+		const mine = () => stub.requests.slice(from);
+		const vwt = join(c.runDir, "worktrees", "verifier");
+		const g = (dir: string, ...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+		const test = "sh test.sh && echo TEST-PASSED || echo TEST-FAILED; sleep 1; echo HEAD=$(git rev-parse HEAD)";
+		let a = "";
+		let b = "";
+		hook = (r) => {
+			if (r.member === "worker-1") return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.member !== "verifier") return undefined;
+			if (r.turn === 0) return r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" };
+			if (r.turn !== 1) return { tool: "swarm_wait" };
+			switch (r.round) {
+				case 0:
+					return { tool: "read_board" };
+				case 1:
+					// B, whose test fails, lands and is handed off; in one batch the verifier tests A and waits.
+					b = landFile(cwd, c.branch, "test.sh", "exit 1\n");
+					c.board.postSync("worker-1", { text: `Landed ${b.slice(0, 7)}, @verifier please check` });
+					return { batch: [{ tool: "bash", args: { command: test } }, { tool: "swarm_wait" }] };
+				case 2:
+					return {
+						tool: "post_message",
+						args: { text: `Tests pass on ${b.slice(0, 7)}. @coordinator signed off.`, kind: "result" },
+					};
+				default:
+					return { tool: "swarm_wait" };
+			}
+		};
+		try {
+			await c.start();
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked");
+			// A, whose test passes, lands; the verifier is woken at A.
+			a = landFile(cwd, c.branch, "test.sh", "exit 0\n");
+			c.board.postSync("worker-1", { text: `Landed ${a.slice(0, 7)}, @verifier please check` });
+			const verifier = (round: number) =>
+				mine().find((r) => r.member === "verifier" && r.turn === 1 && r.round === round);
+			await until(() => verifier(3) !== undefined, 30_000, "the verifier's sign-off");
+			const batch = JSON.stringify(verifier(2)?.messages.slice(-2));
+			// The bash ran to its end at A: its test passed there and it read A's HEAD, not B's.
+			expect(batch).toContain("TEST-PASSED");
+			expect(batch).toContain(`HEAD=${a}`);
+			expect(batch).not.toContain(`HEAD=${b}`);
+			// Then swarm_wait moved the checkout to B, and said so.
+			expect(batch).toContain(`Your checkout is now at ${b.slice(0, 7)}`);
+			expect(g(vwt, "rev-parse", "HEAD")).toBe(b);
+			// Signing off on B without running anything there is not credited, and the verifier is told.
+			expect(JSON.stringify(verifier(3)?.messages.at(-1))).toContain(
+				`Your checkout moved to ${b.slice(0, 7)} after your last command ran`,
+			);
+			await until(() => parked(c, "verifier"), 30_000, "verifier parked again");
+			const r = (await c.finish("Verified")) as FinishRefusal;
+			expect(r.refused).toContain(
+				`none of its commands ran there after its checkout moved to it, so ${b.slice(0, 7)} was not tested`,
 			);
 		} finally {
 			hook = undefined;

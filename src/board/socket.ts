@@ -8,7 +8,11 @@ import type { BoardEntry, MemberId } from "../types.ts";
 import type { BoardDraft, BoardPage } from "./store.ts";
 
 export type BoardRequest =
-	| { op: "post"; draft: BoardDraft }
+	/**
+	 * `tested`: the commit the member's checkout was at when its last bash command ended (none: no
+	 * command yet), so a sign-off counts only for a commit that was there while something ran.
+	 */
+	| { op: "post"; draft: BoardDraft; tested?: string }
 	| { op: "read"; since?: number; limit?: number }
 	| { op: "park"; reason?: string };
 

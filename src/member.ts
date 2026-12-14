@@ -1,6 +1,7 @@
 // The extension each swarm member's Pi child loads (`pi --mode rpc -e src/member.ts`).
 // It gives the member three board tools, all served by the controller over a Unix socket:
 // post_message, read_board and swarm_wait (a terminating call that parks the member).
+import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -118,6 +119,25 @@ export default function memberExtension(pi: ExtensionAPI): void {
 		const why = typeof path === "string" ? outsideWorkspace(path, process.cwd(), env[ENV.scratch]) : undefined;
 		return why ? { block: true, reason: why } : undefined;
 	});
+	// A read-only member (the verifier: a team branch and no branch of its own) reports, with each
+	// post, the commit its checkout was at when its last bash command ended. The controller credits a
+	// sign-off only to that commit, and only if the checkout is still there: a checkout moved after
+	// the tests ran (a wake, or swarm_wait handing over posts) was not tested.
+	let tested: string | undefined;
+	const follows = Boolean(process.env[ENV.team]) && !process.env[ENV.own];
+	if (follows)
+		pi.on("tool_result", (event) => {
+			if (event.toolName !== "bash") return;
+			try {
+				tested = execFileSync("git", ["rev-parse", "--verify", "-q", "HEAD^{commit}"], {
+					cwd: process.cwd(),
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "ignore"],
+				}).trim();
+			} catch {
+				tested = undefined;
+			}
+		});
 	const tools = readTools();
 	const texts = (name: BoardTool, base: ToolText) => {
 		const t = toolText(tools, name, base);
@@ -143,8 +163,15 @@ export default function memberExtension(pi: ExtensionAPI): void {
 			),
 			ref: Type.Optional(Type.Number({ description: "Post number this replies to" })),
 		}),
+		// One at a time with the member's other calls: a bash command in the same batch has ended
+		// (and `tested` says where) before the post is made.
+		executionMode: "sequential",
 		async execute(_id, params) {
-			const { entry, note } = await board.request<{ entry: BoardEntry; note?: string }>({ op: "post", draft: params });
+			const { entry, note } = await board.request<{ entry: BoardEntry; note?: string }>({
+				op: "post",
+				draft: params,
+				...(follows && tested ? { tested } : {}),
+			});
 			return { content: text(withNote(postedText(entry), note)), details: { seq: entry.seq } };
 		},
 	});
@@ -185,6 +212,9 @@ export default function memberExtension(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			reason: Type.Optional(Type.String({ description: "What you are waiting for" })),
 		}),
+		// Handing over posts may move a read-only member's checkout: never while another call of the
+		// same batch runs in it. A sequential tool makes Pi run its whole batch one call at a time.
+		executionMode: "sequential",
 		async execute(_id, params) {
 			const reply = await board.request<{ parked: boolean; unread: BoardEntry[]; note?: string }>({
 				op: "park",
