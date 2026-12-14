@@ -4,7 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { type FinishRefusal, type RunResults, SwarmController } from "../src/controller/controller.ts";
+import {
+	COORDINATOR_POSTS_PER_TURN,
+	type FinishRefusal,
+	type RunResults,
+	SwarmController,
+} from "../src/controller/controller.ts";
 import { DEFAULT_POLICY, type SwarmPolicy } from "../src/policy.ts";
 import { loadPrompts } from "../src/prompts.ts";
 import { type BoardEntry, type HostedModel, type SwarmPlan, type Usage, ZERO_USAGE } from "../src/types.ts";
@@ -1481,6 +1486,170 @@ describe("SwarmController with real Pi children", () => {
 				await expect(c.start()).rejects.toThrow(/A shared checkout needs a commit/);
 				expect(refs(cwd)).toEqual([]);
 			} finally {
+				await c.stop();
+			}
+		}, 90_000);
+	});
+
+	describe("a run that cannot go on ends instead of looping", () => {
+		// What a parked member does when woken: read the board and park again, without signing off.
+		const idle = (r: Parameters<Script>[0]) => (r.step === 0 ? { tool: "read_board" } : { tool: "swarm_wait" });
+		const allParked = (c: SwarmController) => parked(c, "worker-1") && parked(c, "verifier");
+		const results = (c: SwarmController) => JSON.parse(readFileSync(join(c.board.dir, "results.json"), "utf8"));
+
+		it("the budget holds the verifier: the coordinator's next post ends the run and says why", async () => {
+			// The real run: a commit landed with no sign-off on it, the budget then held the verifier's
+			// wakes, and the coordinator, mid-turn, kept posting to it.
+			const cwd = repo();
+			const session = { costUsd: 0 };
+			const notices: string[] = [];
+			const c = controller(cwd, { budgetUsd: 1 }, [], undefined, () => ({ ...ZERO_USAGE, costUsd: session.costUsd }), {
+				finishGraceMs: 300,
+				onNotice: (m) => notices.push(m),
+			});
+			hook = (r) => (r.member === "coordinator" ? undefined : idle(r));
+			try {
+				await c.start();
+				await until(() => allParked(c), 30_000, "members parked");
+				const head = land(c, cwd, false);
+				c.setCoordinatorBusy(true);
+				const first = (await c.finish("Verified")) as FinishRefusal;
+				expect(first.refused).toMatch(/^swarm_finish refused: the work is not done yet/);
+				expect(c.snapshot().phase).toBe("running");
+				// The coordinator's turn has used up the budget.
+				session.costUsd = 0.999;
+				const wakes = c.snapshot().members.find((m) => m.id === "verifier")!.wakes;
+				c.post({ text: `@verifier please sign off on ${head.slice(0, 7)}` });
+				const after = await c.afterCoordinatorPost();
+				expect(after?.endTurn).toBe(true);
+				const note = after!.note;
+				expect(note).toContain("The swarm stopped because it cannot go on: the budget is spent ($");
+				expect(note).toContain(
+					`- @verifier has not signed off on the last commit of \`${c.branch}\` (${head.slice(0, 7)})`,
+				);
+				expect(note).toMatch(/Spent \$\d+\.\d{3} of the \$1\.00 budget \(\$\d+\.\d{3} left\)\./);
+				expect(note).toContain(`the team branch \`${c.branch}\` (at ${head.slice(0, 7)})`);
+				expect(note).toContain("raise budgetUsd in .pi/swarm.json and start a new run");
+				expect(note).toContain("Tell the user this in plain words, then end your turn.");
+				expect(c.snapshot().phase).toBe("stopped");
+				expect(results(c)).toMatchObject({ outcome: "stopped" });
+				expect(results(c).summary).toMatch(/^Stopped: the budget is spent/);
+				// The user is told directly, and the board says the same.
+				expect(notices.at(-1)).toBe(note.split("\n\nTell the user")[0]);
+				expect(c.board.entries.some((e) => e.from === "system" && e.text.startsWith("The swarm stopped"))).toBe(true);
+				// Nobody was woken, and a further post or finish gets the same answer.
+				expect(c.snapshot().members.find((m) => m.id === "verifier")!.wakes).toBe(wakes);
+				expect((await c.afterCoordinatorPost())?.note).toBe(note);
+			} finally {
+				hook = undefined;
+				await c.stop();
+			}
+		}, 90_000);
+
+		it("a refused swarm_finish ends the run when no member can be woken, and so does the coordinator's turn ending", async () => {
+			for (const how of ["finish", "turn end"] as const) {
+				const cwd = repo();
+				const session = { costUsd: 0 };
+				const notices: string[] = [];
+				const c = controller(
+					cwd,
+					{ budgetUsd: 1 },
+					[],
+					undefined,
+					() => ({ ...ZERO_USAGE, costUsd: session.costUsd }),
+					{
+						finishGraceMs: 300,
+						onNotice: (m) => notices.push(m),
+					},
+				);
+				hook = (r) => (r.member === "coordinator" ? undefined : idle(r));
+				try {
+					await c.start();
+					await until(() => allParked(c), 30_000, "members parked");
+					land(c, cwd, false);
+					c.setCoordinatorBusy(true);
+					session.costUsd = 0.999;
+					if (how === "finish") {
+						const r = (await c.finish("Verified")) as FinishRefusal;
+						expect(r.endTurn).toBe(true);
+						expect(r.refused).toContain("The swarm stopped because it cannot go on: the budget is spent");
+					} else {
+						c.setCoordinatorBusy(false);
+						await until(() => c.snapshot().phase === "stopped", 10_000, "stopped");
+					}
+					expect(notices.at(-1)).toContain("Still missing for a finish:");
+				} finally {
+					hook = undefined;
+					await c.stop();
+				}
+			}
+		}, 120_000);
+
+		it("swarm_finish refused three times with nothing new from members ends the run", async () => {
+			const cwd = repo();
+			const c = controller(cwd, {}, [], undefined, undefined, { finishGraceMs: 300 });
+			hook = (r) => (r.member === "coordinator" ? undefined : idle(r));
+			try {
+				await c.start();
+				await until(() => allParked(c), 30_000, "members parked");
+				land(c, cwd, false);
+				// One refusal per coordinator turn, as when keep-going nudges wake it.
+				const refuse = async () => {
+					c.setCoordinatorBusy(true);
+					const r = (await c.finish("Verified")) as FinishRefusal;
+					c.setCoordinatorBusy(false);
+					return r;
+				};
+				expect((await refuse()).endTurn).toBeUndefined();
+				expect((await refuse()).endTurn).toBeUndefined();
+				// A member's post is progress: the count starts again.
+				c.board.postSync("verifier", { text: "@coordinator still checking" });
+				expect((await refuse()).endTurn).toBeUndefined();
+				expect((await refuse()).endTurn).toBeUndefined();
+				expect(c.snapshot().phase).toBe("running");
+				const last = await refuse();
+				expect(last.endTurn).toBe(true);
+				expect(last.refused).toContain(
+					"The swarm stopped because it cannot go on: swarm_finish was refused 3 times in a row, and no member posted or landed anything in between.",
+				);
+				expect(last.refused).toContain("check the work yourself (run its tests and the program) before you merge it");
+				expect(last.refused).not.toContain("budget");
+				expect(c.snapshot().phase).toBe("stopped");
+			} finally {
+				hook = undefined;
+				await c.stop();
+			}
+		}, 90_000);
+
+		it(`the coordinator's ${COORDINATOR_POSTS_PER_TURN}th post in a turn with no reply ends its turn`, async () => {
+			const cwd = repo();
+			const c = controller(cwd, { maxActiveTurns: 1 });
+			hook = (r) => (r.member === "coordinator" ? undefined : idle(r));
+			try {
+				await c.start();
+				await until(() => allParked(c), 30_000, "members parked");
+				c.setCoordinatorBusy(true);
+				const post = async (text: string) => {
+					c.post({ text });
+					return c.afterCoordinatorPost();
+				};
+				for (let i = 1; i < COORDINATOR_POSTS_PER_TURN; i++) expect(await post(`Waiting... ${i}`)).toBeUndefined();
+				// A member's post starts the count again.
+				c.board.postSync("worker-1", { text: "@coordinator on it" });
+				for (let i = 1; i < COORDINATOR_POSTS_PER_TURN; i++)
+					expect(await post(`@verifier sign off ${i}`)).toBeUndefined();
+				const last = await post("@verifier please sign off now");
+				expect(last).toEqual({
+					note: `That is ${COORDINATOR_POSTS_PER_TURN} posts in this turn with no reply from a member: members read them only once your turn ends, and their replies wake you then. Your turn ends here.`,
+					endTurn: true,
+				});
+				// The run goes on; a new turn starts a new count.
+				expect(c.snapshot().phase).toBe("running");
+				c.setCoordinatorBusy(false);
+				c.setCoordinatorBusy(true);
+				expect(await post("one more")).toBeUndefined();
+			} finally {
+				hook = undefined;
 				await c.stop();
 			}
 		}, 90_000);

@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkS
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { COORDINATOR_POSTS_PER_TURN } from "../src/controller/controller.ts";
 import { type Script, StubModel, stubAgentEnv } from "./helpers/stub-model.ts";
 
 const CLI = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
@@ -219,6 +220,131 @@ describe.each(LAUNCHES)("end to end in real Pi (%s)", (_name, launch) => {
 			expect(final.members.coordinator).toMatchObject({ input: 2000, cacheRead: 1600, cacheWrite: 400, output: 400 });
 			expect(final.members["worker-1"]).toMatchObject({ input: 2000, cacheRead: 1600, cacheWrite: 400, output: 400 });
 			expect(final.totals).toMatchObject({ input: 6000, cacheRead: 4800, cacheWrite: 1200, output: 1200 });
+		} finally {
+			child.stdin.end();
+			child.kill("SIGTERM");
+			await stub.stop();
+		}
+	}, 120_000);
+});
+
+// The loop from a real run: swarm_finish is refused (no sign-off), and the coordinator, mid-turn,
+// posts to the verifier on every step. The verifier cannot answer while the coordinator holds the
+// only turn, so without a limit the turn never ends.
+const loopScript: Script = (r) => {
+	if (r.member === "coordinator") {
+		if (r.lastUser.includes("Plan a swarm")) {
+			if (r.step === 0)
+				return {
+					tool: "swarm_plan",
+					args: {
+						id: "loop",
+						goal: "Add reader.py",
+						members: [
+							{ id: "worker-1", role: "worker", brief: "Write reader.py; @verifier when done" },
+							{ id: "verifier", role: "verifier", brief: "Check it; sign off to @coordinator" },
+						],
+					},
+				};
+			return { text: "The swarm is running." };
+		}
+		if (r.step === 0) return { tool: "swarm_finish", args: { summary: "Done." } };
+		return { tool: "post_message", args: { text: "@verifier please sign off now" } };
+	}
+	if (r.step === 0) return { tool: "read_board" };
+	const seen = JSON.stringify(r.messages);
+	if (r.member === "worker-1" && r.turn === 0 && r.step === 1) {
+		const branch = /git push \. HEAD:(\S+?)`/.exec(r.system)?.[1];
+		return {
+			tool: "bash",
+			args: {
+				command: `printf 'x = 1\\n' > reader.py && git add reader.py && git commit -qm reader && git push -q . HEAD:${branch}`,
+			},
+		};
+	}
+	if (r.member === "worker-1" && r.turn === 0 && r.step === 2)
+		return { tool: "post_message", args: { text: "reader.py landed, @verifier", kind: "result" } };
+	// The verifier answers once, with no sign-off, then only parks.
+	if (r.member === "verifier" && r.step === 1 && seen.includes("reader.py landed") && !seen.includes("looks fine"))
+		return { tool: "post_message", args: { text: "@coordinator looks fine so far" } };
+	return { tool: "swarm_wait" };
+};
+
+describe("a coordinator that keeps posting in real Pi", () => {
+	it("has its turn ended after the post limit instead of looping", async () => {
+		const stub = new StubModel(loopScript);
+		const url = await stub.start();
+		const home = mkdtempSync(join(tmpdir(), "swarm-e2e-home-"));
+		const cwd = mkdtempSync(join(tmpdir(), "swarm-e2e-repo-"));
+		const g = (...a: string[]) => execFileSync("git", a, { cwd, stdio: "pipe" });
+		g("init", "-q", "-b", "main");
+		g("config", "user.email", "t@example.com");
+		g("config", "user.name", "t");
+		writeFileSync(join(cwd, "README.md"), "hi\n");
+		g("add", ".");
+		g("commit", "-qm", "init");
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "swarm.json"), JSON.stringify({ maxActiveTurns: 1 }));
+		const child = spawn(
+			process.execPath,
+			[
+				CLI,
+				"--mode",
+				"rpc",
+				"--no-session",
+				"--no-extensions",
+				"-e",
+				resolve("src/index.ts"),
+				"--provider",
+				"huggingface",
+				"--model",
+				"Qwen/Qwen3.8-27B:wafer",
+			],
+			{ cwd, env: { PATH: process.env.PATH, ...stubAgentEnv(home, url) }, stdio: ["pipe", "pipe", "pipe"] },
+		);
+		let settled = 0;
+		let stderr = "";
+		child.stderr.on("data", (d) => {
+			stderr += d;
+		});
+		let buf = "";
+		child.stdout.on("data", (d) => {
+			buf += d;
+			for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+				const line = buf.slice(0, i);
+				buf = buf.slice(i + 1);
+				let rec: { type?: string; method?: string; id?: string; options?: string[] };
+				try {
+					rec = JSON.parse(line);
+				} catch {
+					continue;
+				}
+				if (rec.type === "agent_settled") settled++;
+				if (rec.type === "extension_ui_request" && rec.method === "select")
+					child.stdin.write(
+						`${JSON.stringify({ type: "extension_ui_response", id: rec.id, value: rec.options?.[0] })}\n`,
+					);
+			}
+		});
+		const coordinator = () => stub.requests.filter((q) => q.member === "coordinator");
+		try {
+			child.stdin.write(`${JSON.stringify({ id: "1", type: "prompt", message: "/swarm Add reader.py" })}\n`);
+			// The planning turn, then the turn the verifier's post wakes.
+			const end = Date.now() + 90_000;
+			while (settled < 2) {
+				if (Date.now() > end || child.exitCode !== null || coordinator().length > 40)
+					throw new Error(
+						`the coordinator's turn did not end (${settled} settled, ${coordinator().length} coordinator requests); stderr ${stderr.slice(-1500)}`,
+					);
+				await new Promise((r) => setTimeout(r, 200));
+			}
+			await new Promise((r) => setTimeout(r, 1500));
+			const turn = coordinator().filter((q) => q.lastUser.includes("Board posts for you"));
+			// One refused swarm_finish, then the posts up to the limit; the last one ended the turn.
+			expect(turn).toHaveLength(1 + COORDINATOR_POSTS_PER_TURN);
+			expect(JSON.stringify(turn[1]?.messages.at(-1))).toContain("swarm_finish refused");
+			expect(JSON.stringify(turn.at(-1)?.messages.at(-1))).toContain("Posted #");
+			expect(settled).toBe(2);
 		} finally {
 			child.stdin.end();
 			child.kill("SIGTERM");

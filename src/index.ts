@@ -99,6 +99,11 @@ export interface LiveSwarm extends SwarmSource {
 	finishRule?(): string;
 	stopMember(id: MemberId): Promise<string>;
 	post(draft: { to?: string[]; text: string; kind?: "message" | "result"; ref?: number }): BoardEntry;
+	/**
+	 * After a coordinator post: a note for the coordinator and whether its turn ends (it has posted
+	 * many times this turn with no reply, or the run cannot go on and has ended). Undefined to go on.
+	 */
+	afterCoordinatorPost?(): Promise<{ note: string; endTurn: boolean } | undefined>;
 	read(since: number | undefined, limit?: number): { entries: BoardEntry[]; last: number };
 	postAsUser(text: string): BoardEntry;
 	deliver(id: MemberId): Promise<string>;
@@ -653,8 +658,16 @@ export function createSwarmExtension(factory: SwarmFactory = defaultFactory) {
 				ref: Type.Optional(Type.Number()),
 			}),
 			async execute(_id, params) {
-				const e = needLive().post(params);
-				return { content: text(postedText(e)), details: {} };
+				const swarm = needLive();
+				const e = swarm.post(params);
+				const after = await swarm.afterCoordinatorPost?.();
+				if (!after) return { content: text(postedText(e)), details: {} };
+				refresh();
+				return {
+					content: text(`${postedText(e)}\n\n${after.note}`),
+					details: {},
+					...(after.endTurn ? { terminate: true } : {}),
+				};
 			},
 		});
 

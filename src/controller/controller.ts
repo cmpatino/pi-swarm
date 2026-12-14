@@ -282,6 +282,14 @@ export function finishNow(timed?: { leftMs: number; warnMinutes: number }): stri
 
 const minutesOf = (ms: number) => Math.max(0, Math.round(ms / 60_000));
 
+/**
+ * Posts the coordinator may make in one turn with no member posting in between: members read them
+ * only once its turn ends, so the last one ends its turn.
+ */
+export const COORDINATOR_POSTS_PER_TURN = 5;
+/** Refused swarm_finish calls in a row, with nothing posted or landed by members between them, that end the run. */
+export const REFUSALS_WITHOUT_PROGRESS = 3;
+
 /** What swarm_finish returns when it is too early to finish. */
 export interface FinishRefusal {
 	refused: string;
@@ -291,6 +299,10 @@ export interface FinishRefusal {
 	 */
 	endTurn?: boolean;
 }
+
+/** What the coordinator's tool call returns once the run has ended because it could not go on. */
+const stuckNote = (text: string) =>
+	`${text}\n\nTell the user this in plain words, then end your turn. Do not call swarm tools again: the run is over.`;
 
 /** A member's appended system prompt, from the SWARM.md team, board and role sections. */
 export function memberPrompt(
@@ -347,6 +359,12 @@ export class SwarmController implements SwarmSource {
 	/** Counts the coordinator's turns, so a refusal repeated within one turn can end it. */
 	private coordinatorTurn = 0;
 	private lastRefusal: { turn: number; unmet: string } | undefined;
+	/** Refused finishes in a row with the same members' progress (their last post and the team head). */
+	private refusals = { progress: "", count: 0 };
+	/** The coordinator's posts in its current turn since a member last posted. */
+	private coordinatorStreak = { turn: -1, posts: 0 };
+	/** The explanation, once the run has ended because it could not go on (see endStuck). */
+	private stuckEnd: Promise<string> | undefined;
 	/**
 	 * In a git repository: the commit the verifier's checkout was at when it posted each of its
 	 * results to the coordinator, by post number. A sign-off counts for the commit it was tested on,
@@ -817,6 +835,7 @@ export class SwarmController implements SwarmSource {
 		// Read now, before anything else runs: the checkout the sign-off was made in.
 		else if (report && author) this.checkedAt.set(e.seq, headSync(author.cwd));
 		if (author) {
+			this.coordinatorStreak.posts = 0;
 			author.lastProgressAt = e.ts;
 			author.lastPost = e.seq;
 			author.lastPostAt = e.ts;
@@ -866,7 +885,10 @@ export class SwarmController implements SwarmSource {
 		this.coordinatorBusy = busy;
 		// A wake queued for the coordinator waits for this turn to end (pump skips it while busy).
 		if (busy) this.coordinatorTurn++;
-		else this.pump();
+		else {
+			this.pump();
+			this.endIfBudgetHeld();
+		}
 		this.emit();
 	}
 
@@ -1015,12 +1037,99 @@ export class SwarmController implements SwarmSource {
 	}
 
 	/** Stop dispatching before the cap: keep room for every turn in flight plus the next one. */
-	private budgetAllows(): boolean {
+	private budgetAllows(turns = this.activeTurns() + 1): boolean {
 		const cap = this.opts.policy.budgetUsd;
 		if (!cap) return true;
 		const p = this.plan.model.price;
 		const reserve = Math.max(this.maxTurnCost, (20_000 * p.input + 2_000 * p.output) / 1e6);
-		return this.spent() + reserve * (this.activeTurns() + 1) < cap;
+		return this.spent() + reserve * turns < cap;
+	}
+
+	/**
+	 * Why no member can take another turn, or undefined while one can: none is mid-turn, and the
+	 * budget has no room for even one more turn, or (with `gone`) no worker or verifier is running.
+	 */
+	private cannotGoOn(gone = true): string | undefined {
+		if (this.ended || this.phase === "planned") return undefined;
+		const ms = [...this.members.values()];
+		if (ms.some((m) => m.turnActive)) return undefined;
+		if (!this.budgetAllows(1)) {
+			const cap = this.opts.policy.budgetUsd ?? 0;
+			return `the budget is spent ($${this.spent().toFixed(3)} of $${cap.toFixed(2)}), so no member can be woken`;
+		}
+		if (gone && !ms.some((m) => m.child && !m.child.exited && !m.stopping))
+			return "no worker or verifier is running any more, so no one can be woken";
+		return undefined;
+	}
+
+	/** The coordinator is idle and the budget holds every member: nothing can happen, so end the run. */
+	private endIfBudgetHeld(): void {
+		if (this.coordinatorBusy) return;
+		const why = this.cannotGoOn(false);
+		if (why) void this.endStuck(why);
+	}
+
+	/**
+	 * End a run that cannot go on (cannotGoOn, or finishes refused with no progress), once: stop it
+	 * and say in plain words why, what is still missing for a finish, the budget left and what the
+	 * user can do. The text goes on the board, to the user, and back to the coordinator's tool call.
+	 */
+	private endStuck(why: string): Promise<string> {
+		this.stuckEnd ??= (async () => {
+			const missing = await this.missing();
+			const cap = this.opts.policy.budgetUsd;
+			const spent = this.spent();
+			const head = this.noGit ? undefined : await this.teamHead();
+			const work = this.noGit
+				? `the members' folders are copied into swarm-output/${this.runId}/`
+				: `the team branch \`${this.branch}\`${head ? ` (at ${head.slice(0, 7)})` : ""} and the members' branches are kept`;
+			const next = [
+				...(cap && !this.budgetAllows(1) ? ["raise budgetUsd in .pi/swarm.json and start a new run"] : []),
+				missing.length
+					? "check the work yourself (run its tests and the program) before you merge it"
+					: "merge it: nothing was missing for a finish",
+			];
+			const text = [
+				`The swarm stopped because it cannot go on: ${why}.`,
+				missing.length ? `Still missing for a finish:\n${missing.map((u) => `- ${u}`).join("\n")}` : "",
+				cap
+					? `Spent $${spent.toFixed(3)} of the $${cap.toFixed(2)} budget ($${Math.max(0, cap - spent).toFixed(3)} left).`
+					: `Spent $${spent.toFixed(3)}.`,
+				`The work is not lost: ${work}. You can ${next.join(", or ")}.`,
+			]
+				.filter(Boolean)
+				.join("\n\n");
+			this.board.postSync("system", { kind: "system", to: [], text });
+			await this.stop(`Stopped: ${why}.`);
+			this.opts.onNotice?.(text);
+			return text;
+		})();
+		return this.stuckEnd;
+	}
+
+	/** What a finish needs that the run does not have yet, without waiting for turns to settle. */
+	private async missing(): Promise<string[]> {
+		return (await this.finishCheck(0)).filter((u) => !u.includes("still working"));
+	}
+
+	/**
+	 * After each post by the coordinator: when the run cannot go on, end it; when the coordinator has
+	 * posted COORDINATOR_POSTS_PER_TURN times in this turn with no member posting, end its turn.
+	 * Undefined when it may go on.
+	 */
+	async afterCoordinatorPost(): Promise<{ note: string; endTurn: true } | undefined> {
+		if (this.stuckEnd) return { note: stuckNote(await this.stuckEnd), endTurn: true };
+		const why = this.cannotGoOn();
+		if (why) return { note: stuckNote(await this.endStuck(why)), endTurn: true };
+		if (this.ended) return undefined;
+		if (this.coordinatorStreak.turn !== this.coordinatorTurn)
+			this.coordinatorStreak = { turn: this.coordinatorTurn, posts: 0 };
+		const n = ++this.coordinatorStreak.posts;
+		if (n < COORDINATOR_POSTS_PER_TURN) return undefined;
+		return {
+			note: `That is ${n} posts in this turn with no reply from a member: members read them only once your turn ends, and their replies wake you then. Your turn ends here.`,
+			endTurn: true,
+		};
 	}
 
 	private pump(): void {
@@ -1048,6 +1157,7 @@ export class SwarmController implements SwarmSource {
 						`Swarm budget reached ($${this.spent().toFixed(3)} of $${cap.toFixed(2)}); wakes are held.`,
 					);
 				}
+				this.endIfBudgetHeld();
 				return;
 			}
 			const id = this.queue.shift()!;
@@ -1244,6 +1354,7 @@ export class SwarmController implements SwarmSource {
 			m.toolErrors++;
 		}
 		this.writeMembers();
+		this.endIfBudgetHeld();
 		// A post that raced with parking still gets its wake, but only after a turn that read the
 		// board: a turn that failed before reading is left to the monitor's slower retry.
 		const progressed = (this.board.cursors.get(m.plan.id) ?? 0) > m.cursorAtTurn;
@@ -1422,11 +1533,11 @@ export class SwarmController implements SwarmSource {
 	 * What still stands between the run and a finish, for swarm_finish: members with a turn in
 	 * progress, no member commit on the team branch, and no verifier report since the last one.
 	 */
-	async finishCheck(): Promise<string[]> {
+	async finishCheck(graceMs = this.opts.finishGraceMs ?? 10_000): Promise<string[]> {
 		const unmet: string[] = [];
 		// A member that has just posted is often still ending its turn (parking): give turns in
 		// progress the grace period to settle before counting them.
-		const end = Date.now() + (this.opts.finishGraceMs ?? 10_000);
+		const end = Date.now() + graceMs;
 		const settling = () => [...this.members.values()].some((m) => m.turnActive || m.queued);
 		while (settling() && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
 		const busy = [...this.members.values()].filter((m) => m.turnActive || m.queued).map((m) => `@${m.plan.id}`);
@@ -1515,6 +1626,20 @@ export class SwarmController implements SwarmSource {
 				};
 			}
 			const key = unmet.join(" ");
+			// Refused again with nothing new from members (no post, nothing landed): count it. A refusal
+			// while members work does not count, since their turns are progress.
+			const busy = unmet.some((u) => u.includes("still working"));
+			const progress = `${Math.max(0, ...[...this.members.values()].map((m) => m.lastPost ?? 0))}:${await this.teamHead()}`;
+			this.refusals = {
+				progress,
+				count: busy ? 0 : this.refusals.progress === progress ? this.refusals.count + 1 : 1,
+			};
+			const why =
+				this.cannotGoOn() ??
+				(this.refusals.count >= REFUSALS_WITHOUT_PROGRESS
+					? `swarm_finish was refused ${this.refusals.count} times in a row, and no member posted or landed anything in between`
+					: undefined);
+			if (why) return { refused: stuckNote(await this.endStuck(why)), endTurn: true };
 			if (this.lastRefusal?.turn === this.coordinatorTurn && this.lastRefusal.unmet === key) {
 				return {
 					refused: `swarm_finish refused again, and nothing has changed: ${key} Your turn ends here. Members' posts to you will wake you; finish once they have landed and the verifier has reported. ${blockerHint}`,
