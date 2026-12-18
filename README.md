@@ -12,10 +12,10 @@ pi install git:github.com/huggingface/pi-swarm
 
 ## Quickstart
 
-Serve Qwen3.5-9B with a recent [llama.cpp](https://github.com/ggml-org/llama.cpp):
+Serve Qwen3.5-9B with a recent [llama.cpp](https://github.com/ggml-org/llama.cpp) (builds before b9253 have `llama-server` instead of `llama serve`, with the same flags):
 
 ```sh
-llama server -hf unsloth/Qwen3.5-9B-GGUF:Q8_0 --alias qwen3.5-9b --jinja --no-mmproj \
+llama serve -hf unsloth/Qwen3.5-9B-GGUF:Q8_0 --alias qwen3.5-9b --jinja --no-mmproj \
   -ngl 999 -fa on -ctk q8_0 -ctv q8_0 -c 262144 -np 4 --ctx-checkpoints 4 \
   --host 127.0.0.1 --port 8080
 ```

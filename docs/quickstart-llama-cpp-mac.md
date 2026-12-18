@@ -1,6 +1,6 @@
 # Quickstart: a local swarm with llama.cpp
 
-Run a small pi-swarm team on your own machine: a coordinator, two workers and a verifier, all on Qwen3.5-9B served by `llama-server`. This assumes [Pi](https://github.com/earendil-works/pi) 1.9 or later and a recent [llama.cpp](https://github.com/ggml-org/llama.cpp) are installed (`brew install llama.cpp` on a Mac). [More detail](#more-detail) covers the rest.
+Run a small pi-swarm team on your own machine: a coordinator, two workers and a verifier, all on Qwen3.5-9B served by llama.cpp. This assumes [Pi](https://github.com/earendil-works/pi) 1.9 or later and a recent [llama.cpp](https://github.com/ggml-org/llama.cpp) are installed (`brew install llama.cpp` on a Mac). [More detail](#more-detail) covers the rest.
 
 ## 1. Install pi-swarm
 
@@ -15,12 +15,12 @@ If you installed pi-swarm from a local clone before, remove that copy first: `pi
 In a terminal of its own:
 
 ```sh
-llama-server -hf unsloth/Qwen3.5-9B-GGUF:Q8_0 --alias qwen3.5-9b --jinja --no-mmproj \
+llama serve -hf unsloth/Qwen3.5-9B-GGUF:Q8_0 --alias qwen3.5-9b --jinja --no-mmproj \
   -ngl 999 -fa on -ctk q8_0 -ctv q8_0 -c 262144 -np 4 --ctx-checkpoints 4 \
   --host 127.0.0.1 --port 8080
 ```
 
-The first start downloads the model (9.5 GB). The server is ready when it prints `listening on http://127.0.0.1:8080`. It serves 4 members at once, with 64k tokens of context each, in about 16 GB of memory.
+llama.cpp builds before b9253 have no `llama` command: run `llama-server` with the same flags. The first start downloads the model (9.5 GB). The server is ready when it prints `is ready on http://localhost:8080` (`listening on http://localhost:8080` from `llama-server` or a build before b13446). It serves 4 members at once, with 64k tokens of context each, in about 16 GB of memory.
 
 ## 3. Connect Pi
 

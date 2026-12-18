@@ -1,4 +1,4 @@
-// A local stand-in for an OpenAI-compatible server such as llama-server: chat completions with
+// A local stand-in for an OpenAI-compatible server such as llama.cpp's server: chat completions with
 // scripted SSE replies. Used by the screenshot rig so Pi runs the quickstart's model id without a model.
 // Usage: node stub-router.mjs <port> <script.json> <log.jsonl>
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";

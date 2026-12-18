@@ -28,10 +28,12 @@ const SOURCE = `git:${String(pkg.repository.url)
 const CLONE = `~/.pi/agent/git/${SOURCE.slice("git:".length)}`;
 
 const shBlocks = (text: string) => [...text.matchAll(/```sh\n([\s\S]*?)```/g)].map((m) => m[1] ?? "");
-/** Each `llama-server` command in a shell block that serves a model, with its continuation lines joined. */
+/** How llama.cpp starts its server: `llama serve` (or its alias `llama server`), or the older `llama-server`. */
+const SERVE = /^(?:llama serve|llama server|llama-server) /;
+/** Each server command in a shell block that serves a model, with its continuation lines joined. */
 const commands = shBlocks(doc)
 	.map((b) => b.replace(/\\\n\s*/g, " "))
-	.flatMap((b) => b.split("\n").filter((l) => l.trimStart().startsWith("llama-server ") && l.includes(" -hf ")))
+	.flatMap((b) => b.split("\n").filter((l) => SERVE.test(l.trimStart()) && l.includes(" -hf ")))
 	.map((c) => c.trim().replace(/\s+/g, " "));
 const flag = (cmd: string, ...names: string[]) => {
 	for (const n of names) {
@@ -90,7 +92,7 @@ describe("llama.cpp docs", () => {
 		for (const a of aliases) expect(ids).toContain(a);
 	});
 
-	it("each llama-server command matches its model's contextWindow and the provider's port", () => {
+	it("each server command matches its model's contextWindow and the provider's port", () => {
 		expect(commands.length).toBeGreaterThanOrEqual(3);
 		for (const cmd of commands) {
 			const model = provider.models.find((m: { id: string }) => m.id === flag(cmd, "--alias"));

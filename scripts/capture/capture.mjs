@@ -1,5 +1,5 @@
 // Screenshot rig: real Pi in a pseudo-terminal, the extension loaded from this repo, a stub server
-// standing in for the quickstart's llama-server, and every screen rendered to PNG. Makes no network
+// standing in for the quickstart's llama serve, and every screen rendered to PNG. Makes no network
 // calls and needs no model.
 // Usage: node scripts/capture/capture.mjs <out-dir> [scene ...]
 // Scenes: plan card running board stall triage running-narrow board-narrow (default: all)
